@@ -1,0 +1,1215 @@
+/// Strict JSON encoders and decoders for all MCP wire types.
+///
+/// Built on `std.json.Writer` and `std.json.Doc` / `DocNode` so optional fields are
+/// omitted cleanly, tagged unions match the official MCP schema verbatim, and open
+/// JSON subtrees (`_meta`, `inputSchema`, `outputSchema`, `arguments`, `structuredContent`)
+/// round-trip losslessly.
+namespace mcp;
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+priv fn write_raw_field(mut w: std.json.Writer, key: str, json: str) {
+    let _ = try {
+        w.field_raw(key, json)?
+    } catch {
+        std.json.Bad { .. } => w.field_null(key),
+    }
+}
+
+priv fn write_raw_value(mut w: std.json.Writer, json: str) {
+    let _ = try {
+        w.raw(json)?
+    } catch {
+        std.json.Bad { .. } => w.null(),
+    }
+}
+
+priv fn write_opt_str(mut w: std.json.Writer, key: str, v: Option<str>) {
+    if v is .Some(s) {
+        w.field_str(key, s)
+    }
+}
+
+priv fn write_opt_bool(mut w: std.json.Writer, key: str, v: Option<bool>) {
+    if v is .Some(b) {
+        w.field_bool(key, b)
+    }
+}
+
+priv fn write_opt_u64(mut w: std.json.Writer, key: str, v: Option<u64>) {
+    if v is .Some(n) {
+        w.field_u64(key, n)
+    }
+}
+
+priv fn write_opt_f64(mut w: std.json.Writer, key: str, v: Option<f64>) {
+    if v is .Some(n) {
+        w.field_f64(key, n)
+    }
+}
+
+priv fn write_meta_opt(mut w: std.json.Writer, meta_json: Option<str>) {
+    if meta_json is .Some(raw) {
+        write_raw_field(mut w, "_meta", raw)
+    }
+}
+
+priv fn parse_doc(json: str) -> std.json.Doc fails { Error } {
+    try {
+        std.json.Doc.parse(json)?
+    } catch {
+        std.json.Bad { .. } => fail Error.invalid_params("malformed JSON payload"),
+    }
+}
+
+priv fn require_object(node: std.json.DocNode, what: str) fails { Error } {
+    if !node.is_object() {
+        fail Error.invalid_params("expected JSON object for $what")
+    }
+}
+
+priv fn require_str(node: std.json.DocNode, key: str) -> str fails { Error } {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+        fail Error.invalid_params("field '$key' must be a string")
+    }
+    fail Error.invalid_params("missing required field '$key'")
+}
+
+priv fn opt_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn opt_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn opt_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn opt_f64(node: std.json.DocNode, key: str) -> Option<f64> {
+    if node.get(key) is .Some(v) {
+        return v.as_f64()
+    }
+    .None
+}
+
+priv fn opt_raw(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        return .Some(v.encode())
+    }
+    .None
+}
+
+priv fn read_str_pairs(node: std.json.DocNode) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if !node.is_object() {
+        return pairs
+    }
+    let it = node.fields()
+    loop {
+        match it.next(node) {
+            .Some(f) => {
+                if f.value.as_str() is .Some(val) {
+                    pairs.push((f.key_str(), val))
+                }
+            }
+            .None => break,
+        }
+    }
+    pairs
+}
+
+// =============================================================================
+// Icons, Implementation, Annotations, ProgressToken
+// =============================================================================
+
+pub fn write_icon(mut w: std.json.Writer, icon: Icon) {
+    w.begin_object()
+    w.field_str("src", icon.src)
+    write_opt_str(mut w, "mimeType", icon.mime_type)
+    if !icon.sizes.is_empty() {
+        w.key("sizes")
+        w.begin_array()
+        for sz in icon.sizes {
+            w.str(sz)
+        }
+        w.end_array()
+    }
+    if icon.theme is .Some(th) {
+        let s = match th { .Light => "light", .Dark => "dark" }
+        w.field_str("theme", s)
+    }
+    w.end_object()
+}
+
+pub fn write_icons_opt(mut w: std.json.Writer, icons: [Icon]) {
+    if icons.is_empty() {
+        return ()
+    }
+    w.key("icons")
+    w.begin_array()
+    for ic in icons {
+        write_icon(mut w, ic)
+    }
+    w.end_array()
+}
+
+pub fn write_implementation(mut w: std.json.Writer, info: Implementation) {
+    w.begin_object()
+    w.field_str("name", info.name)
+    w.field_str("version", info.version)
+    write_opt_str(mut w, "title", info.title)
+    write_opt_str(mut w, "description", info.description)
+    write_opt_str(mut w, "websiteUrl", info.website_url)
+    write_icons_opt(mut w, info.icons)
+    w.end_object()
+}
+
+pub fn decode_implementation(node: std.json.DocNode) -> Implementation fails { Error } {
+    require_object(node, "Implementation")?
+    Implementation {
+        name: require_str(node, "name")?,
+        version: require_str(node, "version")?,
+        title: opt_str(node, "title"),
+        description: opt_str(node, "description"),
+        website_url: opt_str(node, "websiteUrl"),
+        icons: [],
+    }
+}
+
+pub fn write_annotations(mut w: std.json.Writer, ann: Annotations) {
+    w.begin_object()
+    if !ann.audience.is_empty() {
+        w.key("audience")
+        w.begin_array()
+        for r in ann.audience {
+            w.str(r.as_str())
+        }
+        w.end_array()
+    }
+    write_opt_f64(mut w, "priority", ann.priority)
+    write_opt_str(mut w, "lastModified", ann.last_modified)
+    w.end_object()
+}
+
+pub fn write_progress_token(mut w: std.json.Writer, token: ProgressToken) {
+    match token {
+        .Str { value } => w.str(value),
+        .Int { value } => w.i64(value),
+    }
+}
+
+pub fn decode_progress_token(node: std.json.DocNode) -> Option<ProgressToken> {
+    if node.as_str() is .Some(s) {
+        return .Some(ProgressToken.Str { value: s })
+    }
+    if node.as_i64() is .Some(i) {
+        return .Some(ProgressToken.Int { value: i })
+    }
+    .None
+}
+
+// =============================================================================
+// Capabilities
+// =============================================================================
+
+pub fn write_tasks_cap(mut w: std.json.Writer, tc: TasksCap) {
+    w.begin_object()
+    if tc.list {
+        w.key("list"); w.begin_object(); w.end_object()
+    }
+    if tc.cancel {
+        w.key("cancel"); w.begin_object(); w.end_object()
+    }
+    if tc.tools_call || tc.sampling_create_message || tc.elicitation_create {
+        w.key("requests")
+        w.begin_object()
+        if tc.tools_call {
+            w.key("tools"); w.begin_object()
+            w.key("call"); w.begin_object(); w.end_object()
+            w.end_object()
+        }
+        if tc.sampling_create_message {
+            w.key("sampling"); w.begin_object()
+            w.key("createMessage"); w.begin_object(); w.end_object()
+            w.end_object()
+        }
+        if tc.elicitation_create {
+            w.key("elicitation"); w.begin_object()
+            w.key("create"); w.begin_object(); w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+pub fn write_server_capabilities(mut w: std.json.Writer, caps: ServerCapabilities) {
+    w.begin_object()
+    if caps.logging {
+        w.key("logging"); w.begin_object(); w.end_object()
+    }
+    if caps.completions {
+        w.key("completions"); w.begin_object(); w.end_object()
+    }
+    if caps.tools is .Some(tc) {
+        w.key("tools")
+        w.begin_object()
+        if tc.list_changed { w.field_bool("listChanged", true) }
+        w.end_object()
+    }
+    if caps.resources is .Some(rc) {
+        w.key("resources")
+        w.begin_object()
+        if rc.subscribe { w.field_bool("subscribe", true) }
+        if rc.list_changed { w.field_bool("listChanged", true) }
+        w.end_object()
+    }
+    if caps.prompts is .Some(pc) {
+        w.key("prompts")
+        w.begin_object()
+        if pc.list_changed { w.field_bool("listChanged", true) }
+        w.end_object()
+    }
+    if caps.tasks is .Some(tk) {
+        w.key("tasks")
+        write_tasks_cap(mut w, tk)
+    }
+    if caps.experimental_json is .Some(raw) {
+        write_raw_field(mut w, "experimental", raw)
+    }
+    if caps.extensions_json is .Some(raw) {
+        write_raw_field(mut w, "extensions", raw)
+    }
+    w.end_object()
+}
+
+pub fn write_client_capabilities(mut w: std.json.Writer, caps: ClientCapabilities) {
+    w.begin_object()
+    if caps.roots is .Some(rc) {
+        w.key("roots")
+        w.begin_object()
+        if rc.list_changed { w.field_bool("listChanged", true) }
+        w.end_object()
+    }
+    if caps.sampling is .Some(sc) {
+        w.key("sampling")
+        w.begin_object()
+        if sc.context { w.key("context"); w.begin_object(); w.end_object() }
+        if sc.tools { w.key("tools"); w.begin_object(); w.end_object() }
+        w.end_object()
+    }
+    if caps.elicitation is .Some(ec) {
+        w.key("elicitation")
+        w.begin_object()
+        if ec.form { w.key("form"); w.begin_object(); w.end_object() }
+        if ec.url { w.key("url"); w.begin_object(); w.end_object() }
+        w.end_object()
+    }
+    if caps.tasks is .Some(tk) {
+        w.key("tasks")
+        write_tasks_cap(mut w, tk)
+    }
+    if caps.experimental_json is .Some(raw) {
+        write_raw_field(mut w, "experimental", raw)
+    }
+    if caps.extensions_json is .Some(raw) {
+        write_raw_field(mut w, "extensions", raw)
+    }
+    w.end_object()
+}
+
+pub fn decode_client_capabilities(node: std.json.DocNode) -> ClientCapabilities {
+    if !node.is_object() {
+        return ClientCapabilities.default()
+    }
+    let roots: Option<RootsCap> = if node.get("roots") is .Some(rn) {
+        if rn.is_object() {
+            Option.Some(RootsCap { list_changed: opt_bool(rn, "listChanged") ?? false })
+        } else { Option.None }
+    } else { Option.None }
+
+    let sampling: Option<SamplingCap> = if node.get("sampling") is .Some(sn) {
+        if sn.is_object() {
+            Option.Some(SamplingCap {
+                context: sn.get("context") is .Some(_),
+                tools: sn.get("tools") is .Some(_),
+            })
+        } else { Option.None }
+    } else { Option.None }
+
+    let elicitation: Option<ElicitationCap> = if node.get("elicitation") is .Some(en) {
+        if en.is_object() {
+            let has_form = en.get("form") is .Some(_)
+            let has_url = en.get("url") is .Some(_)
+            // Back-compat: empty `elicitation: {}` implies form support.
+            Option.Some(ElicitationCap { form: has_form || !has_url, url: has_url })
+        } else { Option.None }
+    } else { Option.None }
+
+    let tasks: Option<TasksCap> = if node.get("tasks") is .Some(tn) {
+        if tn.is_object() {
+            let req = tn.get("requests")
+            let tc = match req {
+                .Some(r) => match r.get("tools") { .Some(t) => t.get("call") is .Some(_), .None => false },
+                .None => false,
+            }
+            let sc = match req {
+                .Some(r) => match r.get("sampling") { .Some(s) => s.get("createMessage") is .Some(_), .None => false },
+                .None => false,
+            }
+            let ec = match req {
+                .Some(r) => match r.get("elicitation") { .Some(e) => e.get("create") is .Some(_), .None => false },
+                .None => false,
+            }
+            Option.Some(TasksCap {
+                list: tn.get("list") is .Some(_),
+                cancel: tn.get("cancel") is .Some(_),
+                tools_call: tc,
+                sampling_create_message: sc,
+                elicitation_create: ec,
+            })
+        } else { Option.None }
+    } else { Option.None }
+
+    ClientCapabilities {
+        roots,
+        sampling,
+        elicitation,
+        tasks,
+        experimental_json: opt_raw(node, "experimental"),
+        extensions_json: opt_raw(node, "extensions"),
+    }
+}
+
+// =============================================================================
+// ResourceContent & ContentBlock
+// =============================================================================
+
+pub fn write_resource_content(mut w: std.json.Writer, rc: ResourceContent) {
+    w.begin_object()
+    match rc {
+        .Text { uri, mime_type, text, meta_json } => {
+            w.field_str("uri", uri)
+            write_opt_str(mut w, "mimeType", mime_type)
+            w.field_str("text", text)
+            write_meta_opt(mut w, meta_json)
+        }
+        .Blob { uri, mime_type, blob, meta_json } => {
+            w.field_str("uri", uri)
+            write_opt_str(mut w, "mimeType", mime_type)
+            w.field_str("blob", blob)
+            write_meta_opt(mut w, meta_json)
+        }
+    }
+    w.end_object()
+}
+
+pub fn write_content_block(mut w: std.json.Writer, block: ContentBlock) {
+    w.begin_object()
+    match block {
+        .Text { text, annotations, meta_json } => {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+            if annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+            write_meta_opt(mut w, meta_json)
+        }
+        .Image { data, mime_type, annotations, meta_json } => {
+            w.field_str("type", "image")
+            w.field_str("data", data)
+            w.field_str("mimeType", mime_type)
+            if annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+            write_meta_opt(mut w, meta_json)
+        }
+        .Audio { data, mime_type, annotations, meta_json } => {
+            w.field_str("type", "audio")
+            w.field_str("data", data)
+            w.field_str("mimeType", mime_type)
+            if annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+            write_meta_opt(mut w, meta_json)
+        }
+        .ResourceLink { uri, name, title, description, mime_type, size, annotations, meta_json } => {
+            w.field_str("type", "resource_link")
+            w.field_str("uri", uri)
+            w.field_str("name", name)
+            write_opt_str(mut w, "title", title)
+            write_opt_str(mut w, "description", description)
+            write_opt_str(mut w, "mimeType", mime_type)
+            write_opt_u64(mut w, "size", size)
+            if annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+            write_meta_opt(mut w, meta_json)
+        }
+        .EmbeddedResource { resource, annotations, meta_json } => {
+            w.field_str("type", "resource")
+            w.key("resource")
+            write_resource_content(mut w, resource)
+            if annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+            write_meta_opt(mut w, meta_json)
+        }
+        .ToolUse { id, name, input_json, meta_json } => {
+            w.field_str("type", "tool_use")
+            w.field_str("id", id)
+            w.field_str("name", name)
+            write_raw_field(mut w, "input", input_json)
+            write_meta_opt(mut w, meta_json)
+        }
+        .ToolResult { tool_use_id, content, structured_content_json, is_error, meta_json } => {
+            w.field_str("type", "tool_result")
+            w.field_str("toolUseId", tool_use_id)
+            w.key("content")
+            w.begin_array()
+            for inner in content {
+                write_content_block(mut w, inner)
+            }
+            w.end_array()
+            if structured_content_json is .Some(sc) {
+                write_raw_field(mut w, "structuredContent", sc)
+            }
+            if is_error { w.field_bool("isError", true) }
+            write_meta_opt(mut w, meta_json)
+        }
+    }
+    w.end_object()
+}
+
+// =============================================================================
+// Tools
+// =============================================================================
+
+pub fn write_tool(mut w: std.json.Writer, tool: Tool) {
+    w.begin_object()
+    w.field_str("name", tool.name)
+    write_opt_str(mut w, "title", tool.title)
+    write_opt_str(mut w, "description", tool.description)
+    write_raw_field(mut w, "inputSchema", tool.input_schema_json)
+    if tool.output_schema_json is .Some(os) {
+        write_raw_field(mut w, "outputSchema", os)
+    }
+    if tool.annotations is .Some(ann) {
+        w.key("annotations")
+        w.begin_object()
+        write_opt_str(mut w, "title", ann.title)
+        write_opt_bool(mut w, "readOnlyHint", ann.read_only_hint)
+        write_opt_bool(mut w, "destructiveHint", ann.destructive_hint)
+        write_opt_bool(mut w, "idempotentHint", ann.idempotent_hint)
+        write_opt_bool(mut w, "openWorldHint", ann.open_world_hint)
+        w.end_object()
+    }
+    if tool.execution is .Some(ex) {
+        if ex.task_support is .Some(ts) {
+            w.key("execution")
+            w.begin_object()
+            w.field_str("taskSupport", ts.as_str())
+            w.end_object()
+        }
+    }
+    write_icons_opt(mut w, tool.icons)
+    write_meta_opt(mut w, tool.meta_json)
+    w.end_object()
+}
+
+pub fn encode_tools_list_result(tools: [Tool], next_cursor: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for t in tools {
+        write_tool(mut w, t)
+    }
+    w.end_array()
+    write_opt_str(mut w, "nextCursor", next_cursor)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_call_tool_result(res: CallToolResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    for b in res.content {
+        write_content_block(mut w, b)
+    }
+    w.end_array()
+    if res.structured_content_json is .Some(sc) {
+        write_raw_field(mut w, "structuredContent", sc)
+    }
+    if res.is_error {
+        w.field_bool("isError", true)
+    }
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_call_tool_params(params_json: str) -> CallToolParams fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    require_object(root, "tools/call params")?
+    let name = require_str(root, "name")?
+    let arguments_json = opt_raw(root, "arguments") ?? "{}"
+    let task: Option<TaskParams> = if root.get("task") is .Some(tn) {
+        if tn.is_object() {
+            Option.Some(TaskParams { ttl_ms: opt_u64(tn, "ttl") })
+        } else { Option.None }
+    } else { Option.None }
+    let mrtr: Option<MrtrContinuation> = match root.get("requestState") {
+        .Some(rs) => match rs.as_str() {
+            .Some(state) => {
+                let responses = opt_raw(root, "inputResponses") ?? "[]"
+                Option.Some(MrtrContinuation { request_state: state, input_responses_json: responses })
+            }
+            .None => Option.None,
+        }
+        .None => Option.None,
+    }
+    CallToolParams {
+        name,
+        arguments_json,
+        meta_json: opt_raw(root, "_meta"),
+        task,
+        mrtr,
+    }
+}
+
+// =============================================================================
+// Resources & templates
+// =============================================================================
+
+pub fn write_resource(mut w: std.json.Writer, r: Resource) {
+    w.begin_object()
+    w.field_str("uri", r.uri)
+    w.field_str("name", r.name)
+    write_opt_str(mut w, "title", r.title)
+    write_opt_str(mut w, "description", r.description)
+    write_opt_str(mut w, "mimeType", r.mime_type)
+    write_opt_u64(mut w, "size", r.size)
+    if r.annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+    write_icons_opt(mut w, r.icons)
+    write_meta_opt(mut w, r.meta_json)
+    w.end_object()
+}
+
+pub fn write_resource_template(mut w: std.json.Writer, t: ResourceTemplate) {
+    w.begin_object()
+    w.field_str("uriTemplate", t.uri_template)
+    w.field_str("name", t.name)
+    write_opt_str(mut w, "title", t.title)
+    write_opt_str(mut w, "description", t.description)
+    write_opt_str(mut w, "mimeType", t.mime_type)
+    if t.annotations is .Some(a) { w.key("annotations"); write_annotations(mut w, a) }
+    write_icons_opt(mut w, t.icons)
+    write_meta_opt(mut w, t.meta_json)
+    w.end_object()
+}
+
+pub fn encode_resources_list_result(resources: [Resource], next_cursor: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("resources")
+    w.begin_array()
+    for r in resources {
+        write_resource(mut w, r)
+    }
+    w.end_array()
+    write_opt_str(mut w, "nextCursor", next_cursor)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_resource_templates_list_result(templates: [ResourceTemplate], next_cursor: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("resourceTemplates")
+    w.begin_array()
+    for t in templates {
+        write_resource_template(mut w, t)
+    }
+    w.end_array()
+    write_opt_str(mut w, "nextCursor", next_cursor)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_read_resource_result(res: ReadResourceResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("contents")
+    w.begin_array()
+    for c in res.contents {
+        write_resource_content(mut w, c)
+    }
+    w.end_array()
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_uri_param(params_json: str, what: str) -> str fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    require_object(root, what)?
+    require_str(root, "uri")?
+}
+
+// =============================================================================
+// Prompts
+// =============================================================================
+
+pub fn write_prompt(mut w: std.json.Writer, p: Prompt) {
+    w.begin_object()
+    w.field_str("name", p.name)
+    write_opt_str(mut w, "title", p.title)
+    write_opt_str(mut w, "description", p.description)
+    if !p.arguments.is_empty() {
+        w.key("arguments")
+        w.begin_array()
+        for arg in p.arguments {
+            w.begin_object()
+            w.field_str("name", arg.name)
+            write_opt_str(mut w, "title", arg.title)
+            write_opt_str(mut w, "description", arg.description)
+            if arg.required { w.field_bool("required", true) }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    write_icons_opt(mut w, p.icons)
+    write_meta_opt(mut w, p.meta_json)
+    w.end_object()
+}
+
+pub fn encode_prompts_list_result(prompts: [Prompt], next_cursor: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("prompts")
+    w.begin_array()
+    for p in prompts {
+        write_prompt(mut w, p)
+    }
+    w.end_array()
+    write_opt_str(mut w, "nextCursor", next_cursor)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_get_prompt_result(res: GetPromptResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_opt_str(mut w, "description", res.description)
+    w.key("messages")
+    w.begin_array()
+    for msg in res.messages {
+        w.begin_object()
+        w.field_str("role", msg.role.as_str())
+        w.key("content")
+        write_content_block(mut w, msg.content)
+        w.end_object()
+    }
+    w.end_array()
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_get_prompt_params(params_json: str) -> GetPromptParams fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    require_object(root, "prompts/get params")?
+    let name = require_str(root, "name")?
+    let arguments = match root.get("arguments") {
+        .Some(an) => read_str_pairs(an),
+        .None => [],
+    }
+    GetPromptParams { name, arguments, meta_json: opt_raw(root, "_meta") }
+}
+
+// =============================================================================
+// Completions
+// =============================================================================
+
+pub fn decode_complete_params(params_json: str) -> CompleteParams fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    require_object(root, "completion/complete params")?
+    let ref_node = match root.get("ref") {
+        .Some(n) => n,
+        .None => fail Error.invalid_params("missing required field 'ref'"),
+    }
+    let ref_type = require_str(ref_node, "type")?
+    let target = if ref_type == "ref/prompt" {
+        CompletionRef.Prompt { name: require_str(ref_node, "name")?, title: opt_str(ref_node, "title") }
+    } else if ref_type == "ref/resource" {
+        CompletionRef.Resource { uri: require_str(ref_node, "uri")? }
+    } else {
+        fail Error.invalid_params("unknown completion ref type: $ref_type")
+    }
+    let arg_node = match root.get("argument") {
+        .Some(n) => n,
+        .None => fail Error.invalid_params("missing required field 'argument'"),
+    }
+    let argument = CompletionArgument {
+        name: require_str(arg_node, "name")?,
+        value: require_str(arg_node, "value")?,
+    }
+    let context_arguments = match root.get("context") {
+        .Some(cn) => match cn.get("arguments") {
+            .Some(an) => read_str_pairs(an),
+            .None => [],
+        }
+        .None => [],
+    }
+    CompleteParams { target, argument, context_arguments, meta_json: opt_raw(root, "_meta") }
+}
+
+pub fn encode_completion_result(res: CompletionResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("completion")
+    w.begin_object()
+    w.key("values")
+    w.begin_array()
+    for v in res.values {
+        w.str(v)
+    }
+    w.end_array()
+    write_opt_u64(mut w, "total", res.total)
+    w.field_bool("hasMore", res.has_more)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// =============================================================================
+// Lifecycle, Discovery, RequestMeta, Logging, Cancellation, Progress
+// =============================================================================
+
+pub fn decode_initialize_params(params_json: str) -> InitializeParams fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    require_object(root, "initialize params")?
+    let protocol_version = require_str(root, "protocolVersion")?
+    let capabilities = match root.get("capabilities") {
+        .Some(cn) => decode_client_capabilities(cn),
+        .None => ClientCapabilities.default(),
+    }
+    let client_info = match root.get("clientInfo") {
+        .Some(ci) => decode_implementation(ci)?,
+        .None => fail Error.invalid_params("missing required field 'clientInfo'"),
+    }
+    InitializeParams {
+        protocol_version,
+        capabilities,
+        client_info,
+        meta_json: opt_raw(root, "_meta"),
+    }
+}
+
+pub fn encode_initialize_result(res: InitializeResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", res.protocol_version)
+    w.key("capabilities")
+    write_server_capabilities(mut w, res.capabilities)
+    w.key("serverInfo")
+    write_implementation(mut w, res.server_info)
+    write_opt_str(mut w, "instructions", res.instructions)
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_server_discover_result(res: ServerDiscoverResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("supportedVersions")
+    w.begin_array()
+    for v in res.supported_versions {
+        w.str(v)
+    }
+    w.end_array()
+    w.key("serverInfo")
+    write_implementation(mut w, res.server_info)
+    w.key("capabilities")
+    write_server_capabilities(mut w, res.capabilities)
+    write_opt_str(mut w, "instructions", res.instructions)
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+/// Extracts `2026-07-28` self-describing request metadata from `params._meta`.
+pub fn decode_request_meta(params_json: Option<str>) -> RequestMeta {
+    let raw = match params_json {
+        .Some(s) => s,
+        .None => return RequestMeta {},
+    }
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return RequestMeta {} }
+    let root = doc.root()
+    let meta = match root.get("_meta") {
+        .Some(m) => m,
+        .None => return RequestMeta {},
+    }
+    if !meta.is_object() {
+        return RequestMeta {}
+    }
+    let caps: Option<ClientCapabilities> = match meta.get(META_CLIENT_CAPABILITIES) {
+        .Some(cn) => Option.Some(decode_client_capabilities(cn)),
+        .None => Option.None,
+    }
+    let client_info: Option<Implementation> = match meta.get(META_CLIENT_INFO) {
+        .Some(ci) => try { Option.Some(decode_implementation(ci)?) } catch { Error { .. } => Option.None },
+        .None => Option.None,
+    }
+    let log_level: Option<LogLevel> = match opt_str(meta, META_LOG_LEVEL) {
+        .Some(s) => LogLevel.parse(s),
+        .None => Option.None,
+    }
+    let progress_token: Option<ProgressToken> = match meta.get(META_PROGRESS_TOKEN) {
+        .Some(pt) => decode_progress_token(pt),
+        .None => Option.None,
+    }
+    let related_task_id: Option<str> = match meta.get(META_RELATED_TASK) {
+        .Some(rt) => opt_str(rt, "taskId"),
+        .None => Option.None,
+    }
+    RequestMeta {
+        protocol_version: opt_str(meta, META_PROTOCOL_VERSION),
+        client_capabilities: caps,
+        client_info,
+        log_level,
+        progress_token,
+        related_task_id,
+        raw_json: .Some(meta.encode()),
+    }
+}
+
+pub fn decode_cursor_param(params_json: Option<str>) -> Option<str> {
+    let raw = match params_json {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    opt_str(doc.root(), "cursor")
+}
+
+pub fn decode_set_level_param(params_json: str) -> LogLevel fails { Error } {
+    let doc = parse_doc(params_json)?
+    let lvl_str = require_str(doc.root(), "level")?
+    match LogLevel.parse(lvl_str) {
+        .Some(lvl) => lvl,
+        .None => fail Error.invalid_params("invalid log level: $lvl_str"),
+    }
+}
+
+pub fn decode_cancelled_params(params_json: str) -> CancelledParams fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    let id_node = match root.get("requestId") {
+        .Some(n) => n,
+        .None => fail Error.invalid_params("missing required field 'requestId'"),
+    }
+    let request_id = if id_node.as_i64() is .Some(i) {
+        jsonrpc.Id.int(i)
+    } else if id_node.as_str() is .Some(s) {
+        jsonrpc.Id.str(move s)
+    } else {
+        fail Error.invalid_params("requestId must be a string or integer")
+    }
+    CancelledParams { request_id, reason: opt_str(root, "reason") }
+}
+
+pub fn encode_log_message_params(p: LogMessageParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("level", p.level.as_str())
+    write_opt_str(mut w, "logger", p.logger)
+    write_raw_field(mut w, "data", p.data_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_progress_params(p: ProgressParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("progressToken")
+    write_progress_token(mut w, p.progress_token)
+    w.field_f64("progress", p.progress)
+    write_opt_f64(mut w, "total", p.total)
+    write_opt_str(mut w, "message", p.message)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_resource_updated_params(uri: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("uri", uri)
+    w.end_object()
+    w.finish()
+}
+
+// =============================================================================
+// Subscriptions (`2026-07-28`)
+// =============================================================================
+
+pub fn decode_subscription_filter(params_json: Option<str>) -> SubscriptionFilter {
+    let raw = match params_json {
+        .Some(s) => s,
+        .None => return SubscriptionFilter {},
+    }
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return SubscriptionFilter {} }
+    let root = doc.root()
+    let resource_subscriptions: Vec<str> = []
+    if root.get("resourceSubscriptions") is .Some(arr) {
+        if arr.is_array() {
+            let it = arr.elems()
+            loop {
+                match it.next(arr) {
+                    .Some(item) => {
+                        if item.as_str() is .Some(u) {
+                            resource_subscriptions.push(u)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+    }
+    SubscriptionFilter {
+        tools_list_changed: opt_bool(root, "toolsListChanged") ?? false,
+        prompts_list_changed: opt_bool(root, "promptsListChanged") ?? false,
+        resources_list_changed: opt_bool(root, "resourcesListChanged") ?? false,
+        resource_subscriptions,
+    }
+}
+
+// =============================================================================
+// Server -> Client: Roots, Sampling, Elicitation, MRTR
+// =============================================================================
+
+pub fn encode_create_message_params(p: CreateMessageParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("messages")
+    w.begin_array()
+    for m in p.messages {
+        w.begin_object()
+        w.field_str("role", m.role.as_str())
+        if m.content.len() == 1 {
+            w.key("content")
+            write_content_block(mut w, m.content[0])
+        } else {
+            w.key("content")
+            w.begin_array()
+            for cb in m.content {
+                write_content_block(mut w, cb)
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if p.model_preferences is .Some(mp) {
+        w.key("modelPreferences")
+        w.begin_object()
+        if !mp.hints.is_empty() {
+            w.key("hints")
+            w.begin_array()
+            for h in mp.hints {
+                w.begin_object()
+                write_opt_str(mut w, "name", h.name)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        write_opt_f64(mut w, "costPriority", mp.cost_priority)
+        write_opt_f64(mut w, "speedPriority", mp.speed_priority)
+        write_opt_f64(mut w, "intelligencePriority", mp.intelligence_priority)
+        w.end_object()
+    }
+    write_opt_str(mut w, "systemPrompt", p.system_prompt)
+    write_opt_str(mut w, "includeContext", p.include_context)
+    write_opt_f64(mut w, "temperature", p.temperature)
+    w.field_u64("maxTokens", p.max_tokens)
+    if !p.stop_sequences.is_empty() {
+        w.key("stopSequences")
+        w.begin_array()
+        for seq in p.stop_sequences {
+            w.str(seq)
+        }
+        w.end_array()
+    }
+    if p.metadata_json is .Some(md) { write_raw_field(mut w, "metadata", md) }
+    if !p.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in p.tools {
+            write_tool(mut w, t)
+        }
+        w.end_array()
+    }
+    if p.tool_choice is .Some(tc) {
+        w.key("toolChoice")
+        w.begin_object()
+        w.field_str("mode", tc.as_str())
+        w.end_object()
+    }
+    write_meta_opt(mut w, p.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_elicit_params(p: ElicitParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("message", p.message)
+    match p.mode {
+        .Form { requested_schema_json } => {
+            w.field_str("mode", "form")
+            write_raw_field(mut w, "requestedSchema", requested_schema_json)
+        }
+        .Url { url, elicitation_id } => {
+            w.field_str("mode", "url")
+            w.field_str("url", url)
+            w.field_str("elicitationId", elicitation_id)
+        }
+    }
+    write_meta_opt(mut w, p.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_elicit_result(res: ElicitResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", res.action.as_str())
+    if res.content_json is .Some(cj) {
+        write_raw_field(mut w, "content", cj)
+    }
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_elicit_result(json: str) -> ElicitResult fails { Error } {
+    let doc = parse_doc(json)?
+    let root = doc.root()
+    let act_str = require_str(root, "action")?
+    let action = match ElicitAction.parse(act_str) {
+        .Some(a) => a,
+        .None => fail Error.invalid_params("invalid elicit action: $act_str"),
+    }
+    ElicitResult {
+        action,
+        content_json: opt_raw(root, "content"),
+        meta_json: opt_raw(root, "_meta"),
+    }
+}
+
+pub fn encode_input_required_result(res: InputRequiredResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "input_required")
+    w.field_str("requestState", res.request_state)
+    w.key("inputRequests")
+    w.begin_array()
+    for req in res.input_requests {
+        w.begin_object()
+        w.field_str("id", req.id)
+        w.field_str("method", req.method)
+        write_raw_field(mut w, "params", req.params_json)
+        w.end_object()
+    }
+    w.end_array()
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+// =============================================================================
+// Tasks
+// =============================================================================
+
+pub fn write_task(mut w: std.json.Writer, t: Task) {
+    w.begin_object()
+    w.field_str("taskId", t.task_id)
+    w.field_str("status", t.status.as_str())
+    write_opt_str(mut w, "statusMessage", t.status_message)
+    w.field_str("createdAt", t.created_at)
+    w.field_str("lastUpdatedAt", t.last_updated_at)
+    write_opt_u64(mut w, "ttl", t.ttl_ms)
+    write_opt_u64(mut w, "pollInterval", t.poll_interval_ms)
+    if t.result_json is .Some(rj) {
+        write_raw_field(mut w, "result", rj)
+    }
+    if t.error is .Some(err) {
+        w.key("error")
+        w.begin_object()
+        w.field_i64("code", err.code.to_i64())
+        w.field_str("message", err.message)
+        if err.data is .Some(d) {
+            write_raw_field(mut w, "data", d)
+        }
+        w.end_object()
+    }
+    write_meta_opt(mut w, t.meta_json)
+    w.end_object()
+}
+
+pub fn encode_task(t: Task) -> str {
+    let w = std.json.Writer.new()
+    write_task(mut w, t)
+    w.finish()
+}
+
+pub fn encode_create_task_result(res: CreateTaskResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("task")
+    write_task(mut w, res.task)
+    write_meta_opt(mut w, res.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_tasks_list_result(tasks: [Task], next_cursor: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tasks")
+    w.begin_array()
+    for t in tasks {
+        write_task(mut w, t)
+    }
+    w.end_array()
+    write_opt_str(mut w, "nextCursor", next_cursor)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_task_id_param(params_json: str) -> str fails { Error } {
+    let doc = parse_doc(params_json)?
+    let root = doc.root()
+    require_object(root, "task params")?
+    require_str(root, "taskId")?
+}
+
+/// Encodes an empty JSON object result (`{}`).
+pub fn encode_empty_object() -> str {
+    "{}"
+}

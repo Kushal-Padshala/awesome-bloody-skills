@@ -1,0 +1,158 @@
+namespace mcp;
+
+test "protocol versions and era classification" {
+    assert is_supported_protocol_version(PROTOCOL_VERSION_LATEST)
+    assert is_supported_protocol_version(PROTOCOL_VERSION_2025_11_25)
+    assert is_supported_protocol_version(PROTOCOL_VERSION_2025_06_18)
+    assert is_supported_protocol_version(PROTOCOL_VERSION_2025_03_26)
+    assert is_supported_protocol_version(PROTOCOL_VERSION_2024_11_05)
+    assert !is_supported_protocol_version("1999-01-01")
+
+    assert protocol_era(PROTOCOL_VERSION_LATEST) is .Some(.Stateless)
+    assert protocol_era(PROTOCOL_VERSION_2025_11_25) is .Some(.Stateful)
+    assert protocol_era("unknown") is .None
+
+    assert negotiate_initialize_version("2025-03-26") == "2025-03-26"
+    assert negotiate_initialize_version("2099-01-01") == PROTOCOL_VERSION_2025_11_25
+    assert supported_protocol_versions().len() == 5
+}
+
+test "error mapping to jsonrpc RpcError" {
+    let rnf = Error.resource_not_found("file:///missing.txt")
+    assert rnf.code == ERR_RESOURCE_NOT_FOUND
+    let rpc = rnf.to_rpc_error()
+    assert rpc.code == -32002i32
+    assert rpc.data is .Some(_)
+
+    let upv = Error.unsupported_protocol_version("2020-01-01", [PROTOCOL_VERSION_LATEST])
+    assert upv.code == ERR_UNSUPPORTED_PROTOCOL_VERSION
+    let doc = std.json.Doc.parse(upv.data ?? "{}")?
+    assert doc.root().get("requested") is .Some(rv) && rv.as_str() == .Some("2020-01-01")
+
+    let uer = Error.url_elicitation_required("auth needed", "[{\"url\":\"https://example.com\"}]")
+    assert uer.code == ERR_URL_ELICITATION_REQUIRED
+}
+
+test "log level ordering and parsing" {
+    assert LogLevel.parse("debug") is .Some(.Debug)
+    assert LogLevel.parse("emergency") is .Some(.Emergency)
+    assert LogLevel.parse("verbose") is .None
+    assert LogLevel.allows(.Warning, .Error)
+    assert LogLevel.allows(.Warning, .Warning)
+    assert !LogLevel.allows(.Warning, .Info)
+}
+
+test "URI template parse, expand, and match" {
+    let t = UriTemplate.parse("file:///repos/{owner}/{repo}/issues{?state,page}")?
+    let expanded = t.expand([
+        ("owner", "anomalyco"),
+        ("repo", "blood"),
+        ("state", "open"),
+    ])
+    assert expanded == "file:///repos/anomalyco/blood/issues?state=open"
+
+    let matched = t.match_uri("file:///repos/anomalyco/blood/issues?state=open&page=2")
+    assert matched is .Some(_)
+    let pairs = match matched {
+        .Some(v) => v,
+        .None => [],
+    }
+    assert pairs.len() == 4
+    assert pairs[0].0 == "owner" && pairs[0].1 == "anomalyco"
+    assert pairs[1].0 == "repo" && pairs[1].1 == "blood"
+    assert pairs[2].0 == "state" && pairs[2].1 == "open"
+    assert pairs[3].0 == "page" && pairs[3].1 == "2"
+
+    assert t.match_uri("http://other/path") is .None
+
+    let reserved = UriTemplate.parse("docs://{+path}")?
+    assert reserved.expand([("path", "guide/effects.md")]) == "docs://guide/effects.md"
+    let rm = reserved.match_uri("docs://guide/effects.md")
+    assert rm is .Some(_)
+}
+
+test "URI template percent decoding" {
+    assert percent_decode("hello%20world%2Ffoo") == "hello world/foo"
+    assert percent_decode("plain") == "plain"
+}
+
+test "codec round-trips for initialize, discover, tools, and MRTR" {
+    let init_json = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":true},\"sampling\":{\"tools\":{}},\"elicitation\":{\"form\":{},\"url\":{}}},\"clientInfo\":{\"name\":\"test-client\",\"version\":\"1.0.0\"}}"
+    let init = decode_initialize_params(init_json)?
+    assert init.protocol_version == "2025-11-25"
+    assert init.client_info.name == "test-client"
+    assert init.capabilities.roots is .Some(RootsCap { list_changed: true })
+    assert init.capabilities.sampling is .Some(SamplingCap { context: false, tools: true })
+    assert init.capabilities.elicitation is .Some(ElicitationCap { form: true, url: true })
+
+    let call = decode_call_tool_params("{\"name\":\"add\",\"arguments\":{\"a\":2,\"b\":3},\"requestState\":\"tok-1\",\"inputResponses\":[{\"id\":\"r1\",\"result\":{\"action\":\"accept\"}}]}")?
+    assert call.name == "add"
+    assert call.mrtr is .Some(_)
+
+    let tool = Tool.new("add", "Add two numbers")
+        .with_title("Add")
+        .with_input_schema("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}}}")
+        .with_output_schema("{\"type\":\"object\",\"properties\":{\"sum\":{\"type\":\"number\"}}}")
+        .with_annotations(ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+    let list_json = encode_tools_list_result([tool], .Some("cursor-2"))
+    let doc = std.json.Doc.parse(list_json)?
+    assert doc.root().get("nextCursor") is .Some(nc) && nc.as_str() == .Some("cursor-2")
+    assert doc.root().get("tools") is .Some(tv) && tv.len() == 1
+
+    let ir = encode_input_required_result(InputRequiredResult {
+        request_state: "state-abc",
+        input_requests: [
+            InputRequest {
+                id: "el-1",
+                method: METHOD_ELICITATION_CREATE,
+                params_json: encode_elicit_params(ElicitParams {
+                    message: "Confirm?",
+                    mode: .Form { requested_schema_json: "{\"type\":\"object\"}" },
+                }),
+            },
+        ],
+    })
+    let ir_doc = std.json.Doc.parse(ir)?
+    assert ir_doc.root().get("type") is .Some(ty) && ty.as_str() == .Some("input_required")
+    assert ir_doc.root().get("requestState") is .Some(rs) && rs.as_str() == .Some("state-abc")
+}
+
+test "request _meta extraction for stateless 2026-07-28" {
+    let raw = "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/logLevel\":\"warning\",\"progressToken\":\"p-42\",\"io.modelcontextprotocol/related-task\":{\"taskId\":\"task-9\"},\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{\"url\":{}}}}}"
+    let meta = decode_request_meta(.Some(raw))
+    assert meta.protocol_version == .Some("2026-07-28")
+    assert meta.log_level is .Some(.Warning)
+    assert meta.progress_token is .Some(ProgressToken.Str { value: "p-42" })
+    assert meta.related_task_id == .Some("task-9")
+    assert meta.client_capabilities is .Some(_)
+}
+
+test "task and completion codecs" {
+    assert TaskStatus.Working.is_terminal() == false
+    assert TaskStatus.InputRequired.is_terminal() == false
+    assert TaskStatus.Completed.is_terminal() == true
+    assert TaskStatus.Failed.is_terminal() == true
+    assert TaskStatus.Cancelled.is_terminal() == true
+
+    let t = Task {
+        task_id: "t-1",
+        status: .Working,
+        status_message: .Some("crunching"),
+        created_at: "2026-12-22T00:00:00Z",
+        last_updated_at: "2026-12-22T00:00:01Z",
+        ttl_ms: .Some(60_000u64),
+        poll_interval_ms: .Some(500u64),
+    }
+    let tj = encode_task(t)
+    let td = std.json.Doc.parse(tj)?
+    assert td.root().get("taskId") is .Some(tid) && tid.as_str() == .Some("t-1")
+    assert td.root().get("status") is .Some(st) && st.as_str() == .Some("working")
+
+    let cp = decode_complete_params("{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"greet\"},\"argument\":{\"name\":\"lang\",\"value\":\"bl\"},\"context\":{\"arguments\":{\"tone\":\"casual\"}}}")?
+    assert cp.argument.name == "lang"
+    assert cp.argument.value == "bl"
+    assert cp.context_arguments.len() == 1
+    let cj = encode_completion_result(CompletionResult.of(["blood", "blaze"]))
+    let cd = std.json.Doc.parse(cj)?
+    assert cd.root().get("completion") is .Some(cm) && cm.get("total") is .Some(tot) && tot.as_u64() == .Some(2u64)
+}

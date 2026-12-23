@@ -1,0 +1,310 @@
+/// MCP protocol versions, method names, header names, metadata keys, and error codes.
+namespace mcp;
+
+// =============================================================================
+// Protocol versions
+// =============================================================================
+
+/// Latest stateless MCP specification revision.
+pub const PROTOCOL_VERSION_LATEST: str = "2026-07-28";
+/// Legacy stateful MCP specification revisions supported for interoperability.
+pub const PROTOCOL_VERSION_2025_11_25: str = "2025-11-25";
+pub const PROTOCOL_VERSION_2025_06_18: str = "2025-06-18";
+pub const PROTOCOL_VERSION_2025_03_26: str = "2025-03-26";
+pub const PROTOCOL_VERSION_2024_11_05: str = "2024-11-05";
+
+/// Wire architecture era for an MCP revision.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProtocolEra {
+    /// `2026-07-28`+: stateless self-describing requests with `server/discover` and MRTR.
+    Stateless,
+    /// `2024-11-05` through `2025-11-25`: session-oriented `initialize` handshake.
+    Stateful,
+}
+
+/// Returns all protocol versions supported by this SDK in preference order (newest first).
+pub fn supported_protocol_versions() -> Vec<str> {
+    [
+        PROTOCOL_VERSION_LATEST,
+        PROTOCOL_VERSION_2025_11_25,
+        PROTOCOL_VERSION_2025_06_18,
+        PROTOCOL_VERSION_2025_03_26,
+        PROTOCOL_VERSION_2024_11_05,
+    ]
+}
+
+/// Returns `true` when `version` is recognized and supported by this SDK.
+pub fn is_supported_protocol_version(version: str) -> bool {
+    version == PROTOCOL_VERSION_LATEST
+        || version == PROTOCOL_VERSION_2025_11_25
+        || version == PROTOCOL_VERSION_2025_06_18
+        || version == PROTOCOL_VERSION_2025_03_26
+        || version == PROTOCOL_VERSION_2024_11_05
+}
+
+/// Classifies a supported protocol version into its wire era, or `.None` if unknown.
+pub fn protocol_era(version: str) -> Option<ProtocolEra> {
+    if version == PROTOCOL_VERSION_LATEST {
+        return .Some(.Stateless)
+    }
+    if version == PROTOCOL_VERSION_2025_11_25
+        || version == PROTOCOL_VERSION_2025_06_18
+        || version == PROTOCOL_VERSION_2025_03_26
+        || version == PROTOCOL_VERSION_2024_11_05
+    {
+        return .Some(.Stateful)
+    }
+    .None
+}
+
+/// Negotiates a protocol version for a legacy `initialize` handshake.
+///
+/// Per the MCP specification, if the client's requested version is supported,
+/// echo it back; otherwise respond with the server's latest supported version
+/// (stateful revisions only when `allow_stateless` is false).
+pub fn negotiate_initialize_version(requested: str) -> str {
+    if requested == PROTOCOL_VERSION_2025_11_25
+        || requested == PROTOCOL_VERSION_2025_06_18
+        || requested == PROTOCOL_VERSION_2025_03_26
+        || requested == PROTOCOL_VERSION_2024_11_05
+    {
+        return requested.clone()
+    }
+    PROTOCOL_VERSION_2025_11_25
+}
+
+/// Returns `true` if `requested` matches any version in `supported`.
+pub fn is_version_in(requested: str, supported: [str]) -> bool {
+    for v in supported {
+        if v == requested {
+            return true
+        }
+    }
+    false
+}
+
+// =============================================================================
+// JSON-RPC method constants
+// =============================================================================
+
+// Lifecycle & discovery
+pub const METHOD_SERVER_DISCOVER: str = "server/discover";
+pub const METHOD_INITIALIZE: str = "initialize";
+pub const METHOD_NOTIFICATIONS_INITIALIZED: str = "notifications/initialized";
+pub const METHOD_PING: str = "ping";
+
+// Core cancellation & progress
+pub const METHOD_NOTIFICATIONS_CANCELLED: str = "notifications/cancelled";
+pub const METHOD_NOTIFICATIONS_PROGRESS: str = "notifications/progress";
+
+// Tools
+pub const METHOD_TOOLS_LIST: str = "tools/list";
+pub const METHOD_TOOLS_CALL: str = "tools/call";
+pub const METHOD_NOTIFICATIONS_TOOLS_LIST_CHANGED: str = "notifications/tools/list_changed";
+
+// Resources
+pub const METHOD_RESOURCES_LIST: str = "resources/list";
+pub const METHOD_RESOURCES_TEMPLATES_LIST: str = "resources/templates/list";
+pub const METHOD_RESOURCES_READ: str = "resources/read";
+pub const METHOD_RESOURCES_SUBSCRIBE: str = "resources/subscribe";
+pub const METHOD_RESOURCES_UNSUBSCRIBE: str = "resources/unsubscribe";
+pub const METHOD_NOTIFICATIONS_RESOURCES_UPDATED: str = "notifications/resources/updated";
+pub const METHOD_NOTIFICATIONS_RESOURCES_LIST_CHANGED: str = "notifications/resources/list_changed";
+
+// Prompts
+pub const METHOD_PROMPTS_LIST: str = "prompts/list";
+pub const METHOD_PROMPTS_GET: str = "prompts/get";
+pub const METHOD_NOTIFICATIONS_PROMPTS_LIST_CHANGED: str = "notifications/prompts/list_changed";
+
+// Completions
+pub const METHOD_COMPLETION_COMPLETE: str = "completion/complete";
+
+// Logging
+pub const METHOD_LOGGING_SET_LEVEL: str = "logging/setLevel";
+pub const METHOD_NOTIFICATIONS_MESSAGE: str = "notifications/message";
+
+// Stateless subscriptions (2026-07-28)
+pub const METHOD_SUBSCRIPTIONS_LISTEN: str = "subscriptions/listen";
+
+// Client-facing server requests (legacy stateful + MRTR payload kinds)
+pub const METHOD_ROOTS_LIST: str = "roots/list";
+pub const METHOD_NOTIFICATIONS_ROOTS_LIST_CHANGED: str = "notifications/roots/list_changed";
+pub const METHOD_SAMPLING_CREATE_MESSAGE: str = "sampling/createMessage";
+pub const METHOD_ELICITATION_CREATE: str = "elicitation/create";
+pub const METHOD_NOTIFICATIONS_ELICITATION_COMPLETE: str = "notifications/elicitation/complete";
+
+// Tasks (2025-11-25 experimental core + 2026-07-28 extension)
+pub const EXTENSION_TASKS: str = "io.modelcontextprotocol/tasks";
+pub const METHOD_TASKS_GET: str = "tasks/get";
+pub const METHOD_TASKS_RESULT: str = "tasks/result";
+pub const METHOD_TASKS_LIST: str = "tasks/list";
+pub const METHOD_TASKS_UPDATE: str = "tasks/update";
+pub const METHOD_TASKS_CANCEL: str = "tasks/cancel";
+pub const METHOD_NOTIFICATIONS_TASKS_STATUS: str = "notifications/tasks/status";
+
+// =============================================================================
+// HTTP transport headers (lowercase canonical names plus wire casing constants)
+// =============================================================================
+
+pub const HEADER_MCP_METHOD: str = "Mcp-Method";
+pub const HEADER_MCP_NAME: str = "Mcp-Name";
+pub const HEADER_MCP_SESSION_ID: str = "Mcp-Session-Id";
+pub const HEADER_MCP_PROTOCOL_VERSION: str = "MCP-Protocol-Version";
+pub const HEADER_LAST_EVENT_ID: str = "Last-Event-ID";
+pub const HEADER_ACCEPT: str = "Accept";
+pub const HEADER_CONTENT_TYPE: str = "Content-Type";
+pub const HEADER_ORIGIN: str = "Origin";
+
+pub const MEDIA_TYPE_JSON: str = "application/json";
+pub const MEDIA_TYPE_SSE: str = "text/event-stream";
+
+// =============================================================================
+// `_meta` envelope keys
+// =============================================================================
+
+pub const META_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion";
+pub const META_CLIENT_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities";
+pub const META_CLIENT_INFO: str = "io.modelcontextprotocol/clientInfo";
+pub const META_SERVER_CAPABILITIES: str = "io.modelcontextprotocol/serverCapabilities";
+pub const META_LOG_LEVEL: str = "io.modelcontextprotocol/logLevel";
+pub const META_PROGRESS_TOKEN: str = "progressToken";
+pub const META_RELATED_TASK: str = "io.modelcontextprotocol/related-task";
+pub const META_SESSION_ID: str = "io.modelcontextprotocol/sessionId";
+
+// =============================================================================
+// MCP error codes (JSON-RPC 2.0 standard + MCP reserved server range)
+// =============================================================================
+
+/// Standard JSON-RPC 2.0: invalid JSON received.
+pub const ERR_PARSE_ERROR: i32 = jsonrpc.ERR_PARSE_ERROR;
+/// Standard JSON-RPC 2.0: invalid Request object.
+pub const ERR_INVALID_REQUEST: i32 = jsonrpc.ERR_INVALID_REQUEST;
+/// Standard JSON-RPC 2.0: method does not exist or capability not enabled.
+pub const ERR_METHOD_NOT_FOUND: i32 = jsonrpc.ERR_METHOD_NOT_FOUND;
+/// Standard JSON-RPC 2.0: invalid method parameter(s).
+pub const ERR_INVALID_PARAMS: i32 = jsonrpc.ERR_INVALID_PARAMS;
+/// Standard JSON-RPC 2.0: internal JSON-RPC error.
+pub const ERR_INTERNAL_ERROR: i32 = jsonrpc.ERR_INTERNAL_ERROR;
+
+/// MCP extension: connection closed before response.
+pub const ERR_CONNECTION_CLOSED: i32 = -32000i32;
+/// MCP extension: request timed out.
+pub const ERR_REQUEST_TIMEOUT: i32 = -32001i32;
+/// MCP extension: resource URI not found (used by 2025-11-25 and earlier).
+pub const ERR_RESOURCE_NOT_FOUND: i32 = -32002i32;
+/// MCP extension: requested protocol version is not supported by the server.
+pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i32 = -32003i32;
+/// MCP extension: server requires URL-mode elicitation before proceeding.
+pub const ERR_URL_ELICITATION_REQUIRED: i32 = -32042i32;
+
+/// Structured MCP protocol error convertible directly to a `jsonrpc.RpcError`.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub code: i32,
+    pub message: str,
+    /// Optional raw JSON text for the JSON-RPC `error.data` member.
+    pub data: Option<str> = .None,
+}
+
+pub fn Error.new(code: i32, move message: str) -> Error {
+    Error { code, message, data: .None }
+}
+
+pub fn Error.with_data_raw(code: i32, move message: str, move data_json: str) -> Error {
+    Error { code, message, data: .Some(data_json) }
+}
+
+pub fn Error.parse_error(move message: str) -> Error {
+    Error.new(ERR_PARSE_ERROR, move message)
+}
+
+pub fn Error.invalid_request(move message: str) -> Error {
+    Error.new(ERR_INVALID_REQUEST, move message)
+}
+
+pub fn Error.method_not_found(method: str) -> Error {
+    Error.new(ERR_METHOD_NOT_FOUND, "Method not found: $method")
+}
+
+pub fn Error.invalid_params(move message: str) -> Error {
+    Error.new(ERR_INVALID_PARAMS, move message)
+}
+
+pub fn Error.internal_error(move message: str) -> Error {
+    Error.new(ERR_INTERNAL_ERROR, move message)
+}
+
+pub fn Error.request_timeout(move message: str) -> Error {
+    Error.new(ERR_REQUEST_TIMEOUT, move message)
+}
+
+/// Constructs a resource-not-found error carrying `{ "uri": ... }` in `data`.
+///
+/// Uses `-32002` for compatibility with `2025-11-25` and earlier revisions.
+pub fn Error.resource_not_found(uri: str) -> Error {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("uri", uri)
+    w.end_object()
+    Error {
+        code: ERR_RESOURCE_NOT_FOUND,
+        message: "Resource not found: $uri",
+        data: .Some(w.finish()),
+    }
+}
+
+/// Constructs an unsupported-protocol-version error listing requested and supported versions.
+pub fn Error.unsupported_protocol_version(requested: str, supported: [str]) -> Error {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("requested", requested)
+    w.key("supported")
+    w.begin_array()
+    for v in supported {
+        w.str(v)
+    }
+    w.end_array()
+    w.end_object()
+    Error {
+        code: ERR_UNSUPPORTED_PROTOCOL_VERSION,
+        message: "Unsupported protocol version: $requested",
+        data: .Some(w.finish()),
+    }
+}
+
+/// Constructs a `-32042` URL elicitation required error carrying `{ "elicitations": [...] }`.
+pub fn Error.url_elicitation_required(move message: str, move elicitations_json: str) -> Error {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("elicitations")
+    let _ = try { w.raw(elicitations_json)? } catch { std.json.Bad { .. } => { w.begin_array(); w.end_array() } }
+    w.end_object()
+    Error {
+        code: ERR_URL_ELICITATION_REQUIRED,
+        message,
+        data: .Some(w.finish()),
+    }
+}
+
+/// Converts an `Error` into a `jsonrpc.RpcError`.
+pub fn Error.to_rpc_error(e: Error) -> jsonrpc.RpcError {
+    match e.data {
+        .Some(raw) => {
+            try {
+                jsonrpc.RpcError.with_data_raw(e.code, e.message.clone(), raw.clone())?
+            } catch {
+                jsonrpc.Error { .. } => jsonrpc.RpcError.new(e.code, e.message.clone()),
+            }
+        }
+        .None => jsonrpc.RpcError.new(e.code, e.message.clone()),
+    }
+}
+
+/// Converts a `jsonrpc.RpcError` into an `Error`.
+pub fn Error.from_rpc_error(e: jsonrpc.RpcError) -> Error {
+    Error {
+        code: e.code,
+        message: e.message.clone(),
+        data: e.data.clone(),
+    }
+}

@@ -1,9 +1,15 @@
-namespace mcp
+/// `mcp`: Pure-Blood, zero-unsafe, zero-FFI Model Context Protocol (MCP) Server SDK.
+///
+/// Supports both the stateless `2026-07-28` MCP specification (with `server/discover`,
+/// self-describing `_meta` envelopes, `Mcp-Method`/`Mcp-Name` routing headers,
+/// `subscriptions/listen`, Multi Round-Trip Requests, and the `io.modelcontextprotocol/tasks`
+/// extension) and legacy stateful revisions (`2025-11-25`, `2025-06-18`, `2025-03-26`,
+/// `2024-11-05`) with `initialize`/`initialized`, `ping`, `logging/setLevel`,
+/// `resources/subscribe`/`unsubscribe`, Streamable HTTP sessions, sampling, roots,
+/// elicitation, completions, progress, cancellation, and pagination.
+namespace mcp;
 
-pub fn greet() -> str {
-    "hello from mcp\n"
-}
-
-test "greets" {
-    assert greet() == "hello from mcp\n"
+/// Returns the SDK crate version string.
+pub fn sdk_version() -> str {
+    "0.1.0"
 }

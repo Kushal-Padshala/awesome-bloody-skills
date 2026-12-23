@@ -1,0 +1,910 @@
+/// Complete MCP schema types covering `2026-07-28` (stateless + MRTR + tasks extension)
+/// and `2024-11-05`..`2025-11-25` (stateful handshake, subscriptions, sampling, elicitation).
+namespace mcp;
+
+// =============================================================================
+// Core metadata, identity, annotations, logging, tokens
+// =============================================================================
+
+/// Theme hint for an icon asset (SEP-973).
+@derive(Copy, std.Eq, std.Show)
+pub enum IconTheme {
+    Light,
+    Dark,
+}
+
+/// Visual icon metadata attached to implementations, tools, resources, and prompts.
+@derive(std.Eq, std.Show)
+pub struct Icon {
+    pub src: str,
+    pub mime_type: Option<str> = .None,
+    pub sizes: Vec<str> = [],
+    pub theme: Option<IconTheme> = .None,
+}
+
+pub fn Icon.new(move src: str) -> Icon {
+    Icon { src }
+}
+
+/// Client or server implementation metadata exchanged during `initialize` / `server/discover`.
+@derive(std.Eq, std.Show)
+pub struct Implementation {
+    pub name: str,
+    pub version: str,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub website_url: Option<str> = .None,
+    pub icons: Vec<Icon> = [],
+}
+
+pub fn Implementation.new(move name: str, move version: str) -> Implementation {
+    Implementation { name, version }
+}
+
+pub fn Implementation.with_title(move info: Implementation, move title: str) -> Implementation {
+    Implementation { title: .Some(title), ..info }
+}
+
+pub fn Implementation.with_description(move info: Implementation, move description: str) -> Implementation {
+    Implementation { description: .Some(description), ..info }
+}
+
+/// Sender or recipient role in messages and annotations.
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    User,
+    Assistant,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .User => "user",
+        .Assistant => "assistant",
+    }
+}
+
+pub fn Role.parse(s: str) -> Option<Role> {
+    if s == "user" { return .Some(.User) }
+    if s == "assistant" { return .Some(.Assistant) }
+    .None
+}
+
+/// Optional annotations attached to content blocks, resources, and resource templates.
+@derive(std.Eq, std.Show)
+pub struct Annotations {
+    pub audience: Vec<Role> = [],
+    pub priority: Option<f64> = .None,
+    pub last_modified: Option<str> = .None,
+}
+
+pub fn Annotations.empty() -> Annotations {
+    Annotations {}
+}
+
+/// RFC 5424 syslog severity levels used by MCP logging.
+@derive(Copy, std.Eq, std.Show)
+pub enum LogLevel {
+    Debug,
+    Info,
+    Notice,
+    Warning,
+    Error,
+    Critical,
+    Alert,
+    Emergency,
+}
+
+pub fn LogLevel.as_str(lvl: LogLevel) -> str {
+    match lvl {
+        .Debug => "debug",
+        .Info => "info",
+        .Notice => "notice",
+        .Warning => "warning",
+        .Error => "error",
+        .Critical => "critical",
+        .Alert => "alert",
+        .Emergency => "emergency",
+    }
+}
+
+/// Severity rank (0 = Debug, 7 = Emergency) for threshold filtering.
+pub fn LogLevel.severity(lvl: LogLevel) -> u8 {
+    match lvl {
+        .Debug => 0u8,
+        .Info => 1u8,
+        .Notice => 2u8,
+        .Warning => 3u8,
+        .Error => 4u8,
+        .Critical => 5u8,
+        .Alert => 6u8,
+        .Emergency => 7u8,
+    }
+}
+
+/// Returns `true` if a message at `lvl` should be emitted under minimum `threshold`.
+pub fn LogLevel.allows(threshold: LogLevel, lvl: LogLevel) -> bool {
+    lvl.severity() >= threshold.severity()
+}
+
+pub fn LogLevel.parse(s: str) -> Option<LogLevel> {
+    if s == "debug" { return .Some(.Debug) }
+    if s == "info" { return .Some(.Info) }
+    if s == "notice" { return .Some(.Notice) }
+    if s == "warning" { return .Some(.Warning) }
+    if s == "error" { return .Some(.Error) }
+    if s == "critical" { return .Some(.Critical) }
+    if s == "alert" { return .Some(.Alert) }
+    if s == "emergency" { return .Some(.Emergency) }
+    .None
+}
+
+/// Token associating progress notifications with an originating request.
+@derive(std.Eq, std.Hash, std.Show)
+pub enum ProgressToken {
+    Str { value: str },
+    Int { value: i64 },
+}
+
+pub fn ProgressToken.str(move value: str) -> ProgressToken {
+    ProgressToken.Str { value }
+}
+
+pub fn ProgressToken.int(value: i64) -> ProgressToken {
+    ProgressToken.Int { value }
+}
+
+/// Generic paginated response envelope.
+@derive(std.Eq, std.Show)
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<str> = .None,
+}
+
+// =============================================================================
+// Capabilities
+// =============================================================================
+
+/// Capability object carrying optional `listChanged`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ListChangedCap {
+    pub list_changed: bool = false,
+}
+
+/// Resource capability flags.
+@derive(Copy, std.Eq, std.Show)
+pub struct ResourcesCap {
+    pub subscribe: bool = false,
+    pub list_changed: bool = false,
+}
+
+/// Client sampling sub-capabilities (`2025-11-25` tool-calling support).
+@derive(Copy, std.Eq, std.Show)
+pub struct SamplingCap {
+    pub context: bool = false,
+    pub tools: bool = false,
+}
+
+/// Client elicitation sub-capabilities (`form` and `url` modes).
+@derive(Copy, std.Eq, std.Show)
+pub struct ElicitationCap {
+    pub form: bool = false,
+    pub url: bool = false,
+}
+
+/// Client roots capability flags.
+@derive(Copy, std.Eq, std.Show)
+pub struct RootsCap {
+    pub list_changed: bool = false,
+}
+
+/// Server/client task capability flags.
+@derive(Copy, std.Eq, std.Show)
+pub struct TasksCap {
+    pub list: bool = false,
+    pub cancel: bool = false,
+    pub tools_call: bool = false,
+    pub sampling_create_message: bool = false,
+    pub elicitation_create: bool = false,
+}
+
+/// Full server capabilities advertised during `initialize` / `server/discover`.
+@derive(std.Eq, std.Show)
+pub struct ServerCapabilities {
+    pub logging: bool = false,
+    pub completions: bool = false,
+    pub tools: Option<ListChangedCap> = .None,
+    pub resources: Option<ResourcesCap> = .None,
+    pub prompts: Option<ListChangedCap> = .None,
+    pub tasks: Option<TasksCap> = .None,
+    /// Optional raw JSON object for `experimental` capabilities.
+    pub experimental_json: Option<str> = .None,
+    /// Optional raw JSON object for `extensions` map (e.g. `io.modelcontextprotocol/tasks`).
+    pub extensions_json: Option<str> = .None,
+}
+
+pub fn ServerCapabilities.default() -> ServerCapabilities {
+    ServerCapabilities {}
+}
+
+/// Full client capabilities carried in `initialize` or `params._meta`.
+@derive(std.Eq, std.Show)
+pub struct ClientCapabilities {
+    pub roots: Option<RootsCap> = .None,
+    pub sampling: Option<SamplingCap> = .None,
+    pub elicitation: Option<ElicitationCap> = .None,
+    pub tasks: Option<TasksCap> = .None,
+    pub experimental_json: Option<str> = .None,
+    pub extensions_json: Option<str> = .None,
+}
+
+pub fn ClientCapabilities.default() -> ClientCapabilities {
+    ClientCapabilities {}
+}
+
+// =============================================================================
+// Resource contents & Content blocks
+// =============================================================================
+
+/// Text or base64-encoded binary contents returned by `resources/read` or embedded in messages.
+@derive(std.Eq, std.Show)
+pub enum ResourceContent {
+    Text {
+        uri: str,
+        mime_type: Option<str> = .None,
+        text: str,
+        meta_json: Option<str> = .None,
+    },
+    Blob {
+        uri: str,
+        mime_type: Option<str> = .None,
+        blob: str,
+        meta_json: Option<str> = .None,
+    },
+}
+
+pub fn ResourceContent.text(move uri: str, move text: str, move mime_type: Option<str>) -> ResourceContent {
+    ResourceContent.Text { uri, mime_type, text, meta_json: .None }
+}
+
+pub fn ResourceContent.blob(move uri: str, move blob: str, move mime_type: Option<str>) -> ResourceContent {
+    ResourceContent.Blob { uri, mime_type, blob, meta_json: .None }
+}
+
+/// All MCP content block variants (tools, prompts, sampling including tool use/result).
+@derive(std.Eq, std.Show)
+pub enum ContentBlock {
+    Text {
+        text: str,
+        annotations: Option<Annotations> = .None,
+        meta_json: Option<str> = .None,
+    },
+    Image {
+        data: str,
+        mime_type: str,
+        annotations: Option<Annotations> = .None,
+        meta_json: Option<str> = .None,
+    },
+    Audio {
+        data: str,
+        mime_type: str,
+        annotations: Option<Annotations> = .None,
+        meta_json: Option<str> = .None,
+    },
+    ResourceLink {
+        uri: str,
+        name: str,
+        title: Option<str> = .None,
+        description: Option<str> = .None,
+        mime_type: Option<str> = .None,
+        size: Option<u64> = .None,
+        annotations: Option<Annotations> = .None,
+        meta_json: Option<str> = .None,
+    },
+    EmbeddedResource {
+        resource: ResourceContent,
+        annotations: Option<Annotations> = .None,
+        meta_json: Option<str> = .None,
+    },
+    ToolUse {
+        id: str,
+        name: str,
+        /// Raw JSON object string for tool call arguments.
+        input_json: str,
+        meta_json: Option<str> = .None,
+    },
+    ToolResult {
+        tool_use_id: str,
+        content: Vec<ContentBlock> = [],
+        structured_content_json: Option<str> = .None,
+        is_error: bool = false,
+        meta_json: Option<str> = .None,
+    },
+}
+
+pub fn ContentBlock.text(move text: str) -> ContentBlock {
+    ContentBlock.Text { text }
+}
+
+pub fn ContentBlock.image(move data: str, move mime_type: str) -> ContentBlock {
+    ContentBlock.Image { data, mime_type }
+}
+
+pub fn ContentBlock.audio(move data: str, move mime_type: str) -> ContentBlock {
+    ContentBlock.Audio { data, mime_type }
+}
+
+pub fn ContentBlock.resource_link(move uri: str, move name: str) -> ContentBlock {
+    ContentBlock.ResourceLink { uri, name }
+}
+
+pub fn ContentBlock.embedded_resource(move resource: ResourceContent) -> ContentBlock {
+    ContentBlock.EmbeddedResource { resource }
+}
+
+// =============================================================================
+// Tools
+// =============================================================================
+
+/// Optional behavioral hints for a tool (`ToolAnnotations`).
+@derive(std.Eq, std.Show)
+pub struct ToolAnnotations {
+    pub title: Option<str> = .None,
+    pub read_only_hint: Option<bool> = .None,
+    pub destructive_hint: Option<bool> = .None,
+    pub idempotent_hint: Option<bool> = .None,
+    pub open_world_hint: Option<bool> = .None,
+}
+
+/// Whether a tool supports or requires task-augmented execution.
+@derive(Copy, std.Eq, std.Show)
+pub enum TaskSupport {
+    Forbidden,
+    Optional,
+    Required,
+}
+
+pub fn TaskSupport.as_str(s: TaskSupport) -> str {
+    match s {
+        .Forbidden => "forbidden",
+        .Optional => "optional",
+        .Required => "required",
+    }
+}
+
+pub fn TaskSupport.parse(s: str) -> Option<TaskSupport> {
+    if s == "forbidden" { return .Some(.Forbidden) }
+    if s == "optional" { return .Some(.Optional) }
+    if s == "required" { return .Some(.Required) }
+    .None
+}
+
+/// Tool execution metadata.
+@derive(Copy, std.Eq, std.Show)
+pub struct ToolExecution {
+    pub task_support: Option<TaskSupport> = .None,
+}
+
+/// Definition of an executable tool returned by `tools/list`.
+@derive(std.Eq, std.Show)
+pub struct Tool {
+    pub name: str,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    /// JSON Schema object describing the tool's input parameters.
+    pub input_schema_json: str = "{\"type\":\"object\"}",
+    /// Optional JSON Schema object describing `structuredContent`.
+    pub output_schema_json: Option<str> = .None,
+    pub annotations: Option<ToolAnnotations> = .None,
+    pub execution: Option<ToolExecution> = .None,
+    pub icons: Vec<Icon> = [],
+    pub meta_json: Option<str> = .None,
+}
+
+pub fn Tool.new(move name: str, move description: str) -> Tool {
+    Tool { name, description: .Some(description) }
+}
+
+pub fn Tool.with_input_schema(move t: Tool, move schema_json: str) -> Tool {
+    Tool { input_schema_json: schema_json, ..t }
+}
+
+pub fn Tool.with_output_schema(move t: Tool, move schema_json: str) -> Tool {
+    Tool { output_schema_json: .Some(schema_json), ..t }
+}
+
+pub fn Tool.with_title(move t: Tool, move title: str) -> Tool {
+    Tool { title: .Some(title), ..t }
+}
+
+pub fn Tool.with_annotations(move t: Tool, move annotations: ToolAnnotations) -> Tool {
+    Tool { annotations: .Some(annotations), ..t }
+}
+
+/// Task request augmentation attached to `tools/call` or other task-capable calls.
+@derive(Copy, std.Eq, std.Show)
+pub struct TaskParams {
+    /// Requested task lifetime in milliseconds, if specified.
+    pub ttl_ms: Option<u64> = .None,
+}
+
+/// Multi Round-Trip Request (`2026-07-28`) continuation attached to retried calls.
+@derive(std.Eq, std.Show)
+pub struct MrtrContinuation {
+    /// Opaque server-issued token from the previous `input_required` result.
+    pub request_state: str,
+    /// Raw JSON array of client-supplied input responses matching `inputRequests`.
+    pub input_responses_json: str,
+}
+
+/// Parameters for `tools/call`.
+@derive(std.Eq, std.Show)
+pub struct CallToolParams {
+    pub name: str,
+    /// Raw JSON object string of arguments (defaults to `"{}"`).
+    pub arguments_json: str = "{}",
+    pub meta_json: Option<str> = .None,
+    pub task: Option<TaskParams> = .None,
+    pub mrtr: Option<MrtrContinuation> = .None,
+}
+
+/// Result returned from `tools/call`.
+@derive(std.Eq, std.Show)
+pub struct CallToolResult {
+    pub content: Vec<ContentBlock>,
+    /// Optional structured output matching the tool's `outputSchema`.
+    pub structured_content_json: Option<str> = .None,
+    pub is_error: bool = false,
+    pub meta_json: Option<str> = .None,
+}
+
+pub fn CallToolResult.text(move text: str) -> CallToolResult {
+    CallToolResult { content: [ContentBlock.text(move text)] }
+}
+
+pub fn CallToolResult.error_text(move text: str) -> CallToolResult {
+    CallToolResult { content: [ContentBlock.text(move text)], is_error: true }
+}
+
+pub fn CallToolResult.structured(move content: Vec<ContentBlock>, move structured_json: str) -> CallToolResult {
+    CallToolResult { content, structured_content_json: .Some(structured_json) }
+}
+
+// =============================================================================
+// Resources & resource templates
+// =============================================================================
+
+/// Concrete resource exposed by the server (`resources/list`).
+@derive(std.Eq, std.Show)
+pub struct Resource {
+    pub uri: str,
+    pub name: str,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    pub size: Option<u64> = .None,
+    pub annotations: Option<Annotations> = .None,
+    pub icons: Vec<Icon> = [],
+    pub meta_json: Option<str> = .None,
+}
+
+pub fn Resource.new(move uri: str, move name: str) -> Resource {
+    Resource { uri, name }
+}
+
+/// Parameterized RFC 6570 URI template exposed by `resources/templates/list`.
+@derive(std.Eq, std.Show)
+pub struct ResourceTemplate {
+    pub uri_template: str,
+    pub name: str,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    pub annotations: Option<Annotations> = .None,
+    pub icons: Vec<Icon> = [],
+    pub meta_json: Option<str> = .None,
+}
+
+pub fn ResourceTemplate.new(move uri_template: str, move name: str) -> ResourceTemplate {
+    ResourceTemplate { uri_template, name }
+}
+
+/// Result returned from `resources/read`.
+@derive(std.Eq, std.Show)
+pub struct ReadResourceResult {
+    pub contents: Vec<ResourceContent>,
+    pub meta_json: Option<str> = .None,
+}
+
+pub fn ReadResourceResult.single(move content: ResourceContent) -> ReadResourceResult {
+    ReadResourceResult { contents: [content] }
+}
+
+// =============================================================================
+// Prompts
+// =============================================================================
+
+/// Argument descriptor for a prompt template.
+@derive(std.Eq, std.Show)
+pub struct PromptArgument {
+    pub name: str,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub required: bool = false,
+}
+
+pub fn PromptArgument.new(move name: str, move description: str, required: bool) -> PromptArgument {
+    PromptArgument { name, description: .Some(description), required }
+}
+
+/// Prompt template descriptor returned by `prompts/list`.
+@derive(std.Eq, std.Show)
+pub struct Prompt {
+    pub name: str,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub arguments: Vec<PromptArgument> = [],
+    pub icons: Vec<Icon> = [],
+    pub meta_json: Option<str> = .None,
+}
+
+pub fn Prompt.new(move name: str, move description: str) -> Prompt {
+    Prompt { name, description: .Some(description) }
+}
+
+/// Message in a resolved prompt (`prompts/get`).
+@derive(std.Eq, std.Show)
+pub struct PromptMessage {
+    pub role: Role,
+    pub content: ContentBlock,
+}
+
+pub fn PromptMessage.user_text(move text: str) -> PromptMessage {
+    PromptMessage { role: .User, content: ContentBlock.text(move text) }
+}
+
+pub fn PromptMessage.assistant_text(move text: str) -> PromptMessage {
+    PromptMessage { role: .Assistant, content: ContentBlock.text(move text) }
+}
+
+/// Arguments passed to `prompts/get`.
+@derive(std.Eq, std.Show)
+pub struct GetPromptParams {
+    pub name: str,
+    pub arguments: Vec<(str, str)> = [],
+    pub meta_json: Option<str> = .None,
+}
+
+/// Result returned from `prompts/get`.
+@derive(std.Eq, std.Show)
+pub struct GetPromptResult {
+    pub description: Option<str> = .None,
+    pub messages: Vec<PromptMessage>,
+    pub meta_json: Option<str> = .None,
+}
+
+// =============================================================================
+// Completions
+// =============================================================================
+
+/// Target reference for `completion/complete`.
+@derive(std.Eq, std.Show)
+pub enum CompletionRef {
+    Prompt { name: str, title: Option<str> = .None },
+    Resource { uri: str },
+}
+
+/// Argument name/prefix pair being completed.
+@derive(std.Eq, std.Show)
+pub struct CompletionArgument {
+    pub name: str,
+    pub value: str,
+}
+
+/// Parameters for `completion/complete`.
+@derive(std.Eq, std.Show)
+pub struct CompleteParams {
+    pub target: CompletionRef,
+    pub argument: CompletionArgument,
+    /// Previously resolved argument values for dependent completion.
+    pub context_arguments: Vec<(str, str)> = [],
+    pub meta_json: Option<str> = .None,
+}
+
+/// Result returned from `completion/complete`.
+@derive(std.Eq, std.Show)
+pub struct CompletionResult {
+    pub values: Vec<str>,
+    pub total: Option<u64> = .None,
+    pub has_more: bool = false,
+}
+
+pub fn CompletionResult.of(move values: Vec<str>) -> CompletionResult {
+    let n = values.len()
+    CompletionResult { values, total: .Some(n), has_more: false }
+}
+
+// =============================================================================
+// Lifecycle, Discovery, Cancellation, Progress, Logging
+// =============================================================================
+
+/// Parameters for legacy `initialize` request.
+@derive(std.Eq, std.Show)
+pub struct InitializeParams {
+    pub protocol_version: str,
+    pub capabilities: ClientCapabilities,
+    pub client_info: Implementation,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Result returned from legacy `initialize` request.
+@derive(std.Eq, std.Show)
+pub struct InitializeResult {
+    pub protocol_version: str,
+    pub capabilities: ServerCapabilities,
+    pub server_info: Implementation,
+    pub instructions: Option<str> = .None,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Result returned from `2026-07-28` `server/discover` request.
+@derive(std.Eq, std.Show)
+pub struct ServerDiscoverResult {
+    pub supported_versions: Vec<str>,
+    pub server_info: Implementation,
+    pub capabilities: ServerCapabilities,
+    pub instructions: Option<str> = .None,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Parameters for `notifications/cancelled`.
+@derive(std.Eq, std.Show)
+pub struct CancelledParams {
+    pub request_id: jsonrpc.Id,
+    pub reason: Option<str> = .None,
+}
+
+/// Parameters for `notifications/progress`.
+@derive(std.Eq, std.Show)
+pub struct ProgressParams {
+    pub progress_token: ProgressToken,
+    pub progress: f64,
+    pub total: Option<f64> = .None,
+    pub message: Option<str> = .None,
+}
+
+/// Parameters for `notifications/message` logging notification.
+@derive(std.Eq, std.Show)
+pub struct LogMessageParams {
+    pub level: LogLevel,
+    pub logger: Option<str> = .None,
+    /// Raw JSON value for `data` (often a JSON string or structured object).
+    pub data_json: str,
+}
+
+// =============================================================================
+// Subscriptions (`2026-07-28` `subscriptions/listen`)
+// =============================================================================
+
+/// Filter payload passed to `subscriptions/listen`.
+@derive(std.Eq, std.Show)
+pub struct SubscriptionFilter {
+    pub tools_list_changed: bool = false,
+    pub prompts_list_changed: bool = false,
+    pub resources_list_changed: bool = false,
+    pub resource_subscriptions: Vec<str> = [],
+}
+
+// =============================================================================
+// Client-facing features: Roots, Sampling, Elicitation, MRTR
+// =============================================================================
+
+/// Workspace root returned by `roots/list`.
+@derive(std.Eq, std.Show)
+pub struct Root {
+    pub uri: str,
+    pub name: Option<str> = .None,
+}
+
+/// Model preference hint for `sampling/createMessage`.
+@derive(std.Eq, std.Show)
+pub struct ModelHint {
+    pub name: Option<str> = .None,
+}
+
+/// Model selection preferences for `sampling/createMessage`.
+@derive(std.Eq, std.Show)
+pub struct ModelPreferences {
+    pub hints: Vec<ModelHint> = [],
+    pub cost_priority: Option<f64> = .None,
+    pub speed_priority: Option<f64> = .None,
+    pub intelligence_priority: Option<f64> = .None,
+}
+
+/// Message in `sampling/createMessage`.
+@derive(std.Eq, std.Show)
+pub struct SamplingMessage {
+    pub role: Role,
+    pub content: Vec<ContentBlock>,
+}
+
+/// Tool choice constraint for `sampling/createMessage` (`2025-11-25` SEP-1577).
+@derive(Copy, std.Eq, std.Show)
+pub enum SamplingToolChoice {
+    Auto,
+    Required,
+    NoneMode,
+}
+
+pub fn SamplingToolChoice.as_str(c: SamplingToolChoice) -> str {
+    match c {
+        .Auto => "auto",
+        .Required => "required",
+        .NoneMode => "none",
+    }
+}
+
+/// Parameters for `sampling/createMessage`.
+@derive(std.Eq, std.Show)
+pub struct CreateMessageParams {
+    pub messages: Vec<SamplingMessage>,
+    pub model_preferences: Option<ModelPreferences> = .None,
+    pub system_prompt: Option<str> = .None,
+    pub include_context: Option<str> = .None,
+    pub temperature: Option<f64> = .None,
+    pub max_tokens: u64,
+    pub stop_sequences: Vec<str> = [],
+    pub metadata_json: Option<str> = .None,
+    pub tools: Vec<Tool> = [],
+    pub tool_choice: Option<SamplingToolChoice> = .None,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Result of `sampling/createMessage`.
+@derive(std.Eq, std.Show)
+pub struct CreateMessageResult {
+    pub role: Role,
+    pub content: Vec<ContentBlock>,
+    pub model: str,
+    pub stop_reason: Option<str> = .None,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Mode for `elicitation/create` (`form` vs `url` out-of-band mode).
+@derive(std.Eq, std.Show)
+pub enum ElicitMode {
+    Form { requested_schema_json: str },
+    Url { url: str, elicitation_id: str },
+}
+
+/// Parameters for `elicitation/create`.
+@derive(std.Eq, std.Show)
+pub struct ElicitParams {
+    pub message: str,
+    pub mode: ElicitMode,
+    pub meta_json: Option<str> = .None,
+}
+
+/// User action returned in `ElicitResult`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ElicitAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+pub fn ElicitAction.as_str(a: ElicitAction) -> str {
+    match a {
+        .Accept => "accept",
+        .Decline => "decline",
+        .Cancel => "cancel",
+    }
+}
+
+pub fn ElicitAction.parse(s: str) -> Option<ElicitAction> {
+    if s == "accept" { return .Some(.Accept) }
+    if s == "decline" { return .Some(.Decline) }
+    if s == "cancel" { return .Some(.Cancel) }
+    .None
+}
+
+/// Result returned from `elicitation/create`.
+@derive(std.Eq, std.Show)
+pub struct ElicitResult {
+    pub action: ElicitAction,
+    /// Optional raw JSON object string containing user-submitted form fields.
+    pub content_json: Option<str> = .None,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Single sub-request emitted inside a `2026-07-28` Multi Round-Trip `input_required` result.
+@derive(std.Eq, std.Show)
+pub struct InputRequest {
+    pub id: str,
+    pub method: str,
+    /// Raw JSON object string for the sub-request `params`.
+    pub params_json: str,
+}
+
+/// Stateless MRTR result asking the client to fulfill `input_requests` and retry.
+@derive(std.Eq, std.Show)
+pub struct InputRequiredResult {
+    pub request_state: str,
+    pub input_requests: Vec<InputRequest>,
+    pub meta_json: Option<str> = .None,
+}
+
+// =============================================================================
+// Tasks (`2025-11-25` experimental core + `2026-07-28` extension)
+// =============================================================================
+
+/// Lifecycle status of an asynchronous MCP task.
+@derive(Copy, std.Eq, std.Show)
+pub enum TaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub fn TaskStatus.as_str(s: TaskStatus) -> str {
+    match s {
+        .Working => "working",
+        .InputRequired => "input_required",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn TaskStatus.parse(s: str) -> Option<TaskStatus> {
+    if s == "working" { return .Some(.Working) }
+    if s == "input_required" { return .Some(.InputRequired) }
+    if s == "completed" { return .Some(.Completed) }
+    if s == "failed" { return .Some(.Failed) }
+    if s == "cancelled" { return .Some(.Cancelled) }
+    .None
+}
+
+/// Returns `true` when `s` is a terminal task state.
+pub fn TaskStatus.is_terminal(s: TaskStatus) -> bool {
+    match s {
+        .Completed | .Failed | .Cancelled => true,
+        .Working | .InputRequired => false,
+    }
+}
+
+/// Task descriptor returned by `tasks/get`, `tasks/list`, `tasks/cancel`, and task creation.
+@derive(std.Eq, std.Show)
+pub struct Task {
+    pub task_id: str,
+    pub status: TaskStatus,
+    pub status_message: Option<str> = .None,
+    pub created_at: str,
+    pub last_updated_at: str,
+    pub ttl_ms: Option<u64> = .None,
+    pub poll_interval_ms: Option<u64> = .None,
+    /// Optional raw JSON payload when completed (`2026-07-28` extension).
+    pub result_json: Option<str> = .None,
+    pub error: Option<Error> = .None,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Result returned when an operation immediately spawns an async task.
+@derive(std.Eq, std.Show)
+pub struct CreateTaskResult {
+    pub task: Task,
+    pub meta_json: Option<str> = .None,
+}
+
+/// Parsed per-request context extracted from `params._meta` (`2026-07-28`) or session state.
+@derive(std.Eq, std.Show)
+pub struct RequestMeta {
+    pub protocol_version: Option<str> = .None,
+    pub client_capabilities: Option<ClientCapabilities> = .None,
+    pub client_info: Option<Implementation> = .None,
+    pub log_level: Option<LogLevel> = .None,
+    pub progress_token: Option<ProgressToken> = .None,
+    pub related_task_id: Option<str> = .None,
+    pub raw_json: Option<str> = .None,
+}
