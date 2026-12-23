@@ -103,7 +103,7 @@ pub fn load_or_default(key: str, fallback: str) -> str needs { ConfigService } {
 pub fn race_with_timeout(
     primary: str,
     replica: str,
-    ms: u64,
+    ms: i64,
 ) -> str needs { HttpFetcher, std.tasks.Tasks } fails { FetchError } {
     try {
         with_timeout(std.time.millis(ms)) {

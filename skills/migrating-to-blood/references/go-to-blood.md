@@ -124,12 +124,13 @@ pub fn race_fetch() -> str needs { std.tasks.Tasks } fails { FetchError } {
     try {
         with_timeout(std.time.millis(100)) {
             race_ok {
-                fetch_from("primary"),
-                fetch_from("replica"),
+                fetch_from("primary")?,
+                fetch_from("replica")?,
             }
         }
     } catch {
         std.tasks.Timeout { .. } => fail FetchError { message: "timeout" },
+        _ => ?,
     }
 }
 
