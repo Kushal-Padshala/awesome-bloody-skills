@@ -1,0 +1,128 @@
+/// Server-Sent Events (SSE) framing and bounded replay store for Streamable HTTP resumability.
+namespace mcp;
+
+/// One recorded SSE event stored for `Last-Event-ID` reconnection replay.
+@derive(std.Eq, std.Show)
+pub struct SseEvent {
+    pub id: str,
+    pub stream_id: str,
+    pub event_type: str = "message",
+    pub data: str,
+}
+
+/// Encodes an SSE event frame with optional `id`, `event`, multi-line `data`, and `retry`.
+pub fn encode_sse_event(
+    id: Option<str>,
+    event_type: Option<str>,
+    data: str,
+    retry_ms: Option<u64>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    if id is .Some(eid) {
+        out.push_str("id: ")
+        out.push_str(eid)
+        out.push_byte(10u8)
+    }
+    if event_type is .Some(ev) {
+        out.push_str("event: ")
+        out.push_str(ev)
+        out.push_byte(10u8)
+    }
+    if retry_ms is .Some(ms) {
+        out.push_str("retry: ")
+        out.push_u64(ms)
+        out.push_byte(10u8)
+    }
+    let first = true
+    for line in data.lines() {
+        out.push_str("data: ")
+        out.push_str(line)
+        out.push_byte(10u8)
+        first = false
+    }
+    if first {
+        out.push_str("data: \n")
+    }
+    out.push_byte(10u8) // blank line terminates SSE event
+    out.to_str() catch { std.Malformed { .. } => "data: \n\n" }
+}
+
+/// Encodes a standard SSE comment keep-alive heartbeat.
+pub fn encode_sse_ping() -> str {
+    ": ping\n\n"
+}
+
+/// Bounded in-memory event log supporting Streamable HTTP `Last-Event-ID` replay.
+@derive(std.Eq, std.Show)
+pub struct EventStore {
+    priv events: Vec<SseEvent> = [],
+    priv max_events: u64 = 1_024u64,
+    priv next_seq: u64 = 1u64,
+}
+
+pub fn EventStore.new() -> EventStore {
+    EventStore {}
+}
+
+pub fn EventStore.with_capacity(max_events: u64) -> EventStore {
+    let cap = if max_events == 0u64 { 1u64 } else { max_events }
+    EventStore { max_events: cap }
+}
+
+/// Records `data` on `stream_id`, returning the assigned monotonic event ID.
+pub fn EventStore.store(mut s: EventStore, move stream_id: str, move data: str) -> str {
+    let seq = s.next_seq
+    s.next_seq += 1u64
+    let id = "ev-$seq"
+    if s.events.len() >= s.max_events {
+        let kept: Vec<SseEvent> = []
+        let i: u64 = 1u64
+        while i < s.events.len() {
+            kept.push(s.events[i].clone())
+            i += 1u64
+        }
+        s.events = kept
+    }
+    s.events.push(SseEvent {
+        id: id.clone(),
+        stream_id,
+        event_type: "message",
+        data,
+    })
+    id
+}
+
+/// Returns all events recorded strictly after `last_event_id` on the same stream.
+///
+/// Returns an empty list if `last_event_id` is not present (e.g. evicted or unknown).
+pub fn EventStore.replay_after(s: EventStore, last_event_id: str) -> Vec<SseEvent> {
+    let stream_opt: Option<str> = Option.None
+    let start_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.events.len() {
+        if s.events[i].id == last_event_id {
+            stream_opt = Option.Some(s.events[i].stream_id.clone())
+            start_idx = i + 1u64
+            break
+        }
+        i += 1u64
+    }
+    let target_stream = match stream_opt {
+        .Some(st) => st,
+        .None => return [],
+    }
+    let out: Vec<SseEvent> = []
+    let j = start_idx
+    while j < s.events.len() {
+        if s.events[j].stream_id == target_stream {
+            out.push(s.events[j].clone())
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Returns the total number of retained events.
+pub fn EventStore.len(s: EventStore) -> u64 {
+    s.events.len()
+}

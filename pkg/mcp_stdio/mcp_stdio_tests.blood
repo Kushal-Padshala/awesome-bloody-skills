@@ -1,0 +1,25 @@
+namespace mcp_stdio;
+
+@derive(Copy)
+priv struct PingHandler {}
+
+impl mcp.Handler for PingHandler {}
+
+test "live stdio runner handles discover, ping, notifications, and EOF via Stdio.Capture" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+        )
+        let cfg = mcp.ServerConfig.new(
+            mcp.Implementation.new("capture-server", "0.1.0"),
+            mcp.ServerCapabilities.default(),
+        )
+        let srv = mcp.Server.new(cfg, PingHandler {})
+        serve(mut srv)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 2
+        assert lines[0].contains("supportedVersions")
+        assert lines[1].contains("\"id\":2")
+    }
+}

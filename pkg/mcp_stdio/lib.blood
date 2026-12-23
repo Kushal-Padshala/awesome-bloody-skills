@@ -1,0 +1,95 @@
+/// Live stdio transport runner for `mcp.Server<H>`.
+///
+/// Minimal capability footprint (`caps: [.Stdio]` only). Transport diagnostics go strictly
+/// to stderr so stdout carries only valid newline-delimited JSON-RPC 2.0 messages.
+namespace mcp_stdio;
+
+/// Runs `server` on standard input/output until EOF or broken pipe.
+pub fn serve<H: mcp.Handler>(mut server: mcp.Server<H>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    serve_with_max_frame(mut server, mcp.DEFAULT_MAX_STDIO_FRAME_BYTES)?
+}
+
+/// Runs `server` on stdin/stdout with a custom maximum incoming frame size.
+pub fn serve_with_max_frame<H: mcp.Handler>(
+    mut server: mcp.Server<H>,
+    max_frame_bytes: u64,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let framer = mcp.StdioFramer.with_max_frame_bytes(max_frame_bytes)
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0u64 {
+            break
+        }
+        try {
+            framer.push(chunk.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("mcp_stdio: framing error: ${e.message}")
+                let err_line = encode_error_line(e)
+                if !std.sys.Stdio.write_out_or_broken_pipe(err_line.view_of())? {
+                    return ()
+                }
+                continue
+            }
+        }
+        loop {
+            let frame_opt = try {
+                framer.next_frame()?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("mcp_stdio: bad frame: ${e.message}")
+                    let err_line = encode_error_line(e)
+                    if !std.sys.Stdio.write_out_or_broken_pipe(err_line.view_of())? {
+                        return ()
+                    }
+                    continue
+                }
+            }
+            let line = match frame_opt {
+                .Some(l) => l,
+                .None => break,
+            }
+            let replies = server.step_stdio_line(line)
+            for reply in replies {
+                let wire = mcp.encode_stdio_line(reply)
+                if !std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())? {
+                    return ()
+                }
+            }
+        }
+    }
+
+    // Flush final frame if stdin closed without a trailing newline
+    let tail_opt: Option<str> = try {
+        framer.finish()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp_stdio: trailing frame error: ${e.message}")
+            Option.None
+        }
+    }
+    if tail_opt is .Some(tail) {
+        let replies = server.step_stdio_line(tail)
+        for reply in replies {
+            let wire = mcp.encode_stdio_line(reply)
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())?
+        }
+    }
+}
+
+priv fn encode_error_line(err: mcp.Error) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_null("id")
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", err.code.to_i64())
+    w.field_str("message", err.message)
+    w.end_object()
+    w.end_object()
+    mcp.encode_stdio_line(w.finish())
+}

@@ -1,0 +1,180 @@
+namespace mcp;
+
+@derive(Copy)
+priv struct EchoHandler {}
+
+impl Handler for EchoHandler {
+    fn list_tools(
+        mut h: EchoHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Tool> fails { Error } {
+        Page { items: [Tool.new("ping_tool", "Ping")], next_cursor: .None }
+    }
+
+    fn call_tool(
+        mut h: EchoHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: CallToolParams,
+    ) -> CallOutcome fails { Error } {
+        st.queue_log(ctx.effective_log_level, .Info, .Some("echo"), "\"running\"")
+        CallOutcome.text("ok:${params.name}")
+    }
+}
+
+priv fn make_http_transport(config: HttpConfig) -> StreamableHttp<EchoHandler> {
+    let caps = ServerCapabilities {
+        logging: true,
+        tools: .Some(ListChangedCap { list_changed: true }),
+    }
+    let srv_cfg = ServerConfig.new(Implementation.new("http-test", "0.1.0"), caps)
+    let srv = Server.new(srv_cfg, EchoHandler {})
+    StreamableHttp.new(config.clone(), srv)
+}
+
+test "stdio framer handles chunked input, CRLF, blank lines, and EOF" {
+    let f = StdioFramer.new()
+    f.push(std.bytes.of_str("{\"a\":1"))?
+    assert f.next_frame()? is .None
+    f.push(std.bytes.of_str("}\r\n\n  \r\n{\"b\":2}\n{\"c\":3}"))?
+    assert f.next_frame()? == .Some("{\"a\":1}")
+    assert f.next_frame()? == .Some("{\"b\":2}")
+    assert f.next_frame()? is .None
+    assert f.finish()? == .Some("{\"c\":3}")
+    assert f.buffered_len() == 0u64
+
+    let line = encode_stdio_line("{\"msg\":\"a\nb\rc\"}")
+    let s = line.to_str()?
+    assert s == "{\"msg\":\"a b c\"}\n"
+}
+
+test "stdio framer enforces max_frame_bytes" {
+    let f = StdioFramer.with_max_frame_bytes(8u64)
+    f.push(std.bytes.of_str("0123456789\n"))?
+    let failed = try { let _ = f.next_frame()?; false } catch { Error { .. } => true }
+    assert failed
+}
+
+test "SSE encoding and Last-Event-ID replay" {
+    let ev = encode_sse_event(.Some("ev-1"), .Some("message"), "line1\nline2", .Some(1000u64))
+    assert ev == "id: ev-1\nevent: message\nretry: 1000\ndata: line1\ndata: line2\n\n"
+    assert encode_sse_ping() == ": ping\n\n"
+
+    let store = EventStore.with_capacity(4u64)
+    let id1 = store.store("s1", "m1")
+    let id2 = store.store("s1", "m2")
+    let _ = store.store("s2", "other")
+    let id3 = store.store("s1", "m3")
+
+    let replay = store.replay_after(id1)
+    assert replay.len() == 2
+    assert replay[0].id == id2 && replay[0].data == "m2"
+    assert replay[1].id == id3 && replay[1].data == "m3"
+    assert store.replay_after("unknown").is_empty()
+}
+
+test "Streamable HTTP full stateful + stateless lifecycle" {
+    let cfg = HttpConfig {
+        allowed_origins: ["http://localhost:3000"],
+        enable_cors: true,
+        ..HttpConfig.default()
+    }
+    let http = make_http_transport(cfg)
+
+    // Forbidden origin -> 403
+    let bad_origin = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Origin", "https://evil.example")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+    })
+    assert bad_origin.status == 403u16
+
+    // Unsupported MCP-Protocol-Version -> 400
+    let bad_ver = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("MCP-Protocol-Version", "1999-01-01")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+    })
+    assert bad_ver.status == 400u16
+
+    // Mismatched Mcp-Method header -> 400
+    let bad_route = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Mcp-Method", "tools/call")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+    })
+    assert bad_route.status == 400u16
+
+    // Initialize issues Mcp-Session-Id
+    let init = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Origin", "http://localhost:3000"), ("Accept", "application/json, text/event-stream")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}",
+    })
+    assert init.status == 200u16
+    assert http.sessions.len() == 1u64
+
+    // Notification -> 202 Accepted
+    let note = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Mcp-Session-Id", "mcp-sess-1")],
+        body: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    })
+    assert note.status == 202u16
+
+    // tools/call with Accept: text/event-stream returns SSE containing log + result
+    let call = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [
+            ("Accept", "application/json, text/event-stream"),
+            ("Mcp-Session-Id", "mcp-sess-1"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "ping_tool"),
+        ],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ping_tool\",\"arguments\":{}}}",
+    })
+    assert call.status == 200u16
+    assert call.content_type == .Some(MEDIA_TYPE_SSE)
+    assert call.body.contains("event: message")
+    assert call.body.contains("ok:ping_tool")
+
+    // GET SSE reconnect with Last-Event-ID replays missed event
+    let get_resp = http.handle(HttpRequest {
+        method: "GET",
+        path: "/mcp",
+        headers: [
+            ("Accept", "text/event-stream"),
+            ("Mcp-Session-Id", "mcp-sess-1"),
+            ("Last-Event-ID", "ev-1"),
+        ],
+    })
+    assert get_resp.status == 200u16
+    assert get_resp.streaming
+    assert get_resp.body.contains("ok:ping_tool")
+
+    // DELETE removes session; subsequent GET returns 404
+    let del = http.handle(HttpRequest {
+        method: "DELETE",
+        path: "/mcp",
+        headers: [("Mcp-Session-Id", "mcp-sess-1")],
+    })
+    assert del.status == 200u16
+    let gone = http.handle(HttpRequest {
+        method: "GET",
+        path: "/mcp",
+        headers: [("Accept", "text/event-stream"), ("Mcp-Session-Id", "mcp-sess-1")],
+    })
+    assert gone.status == 404u16
+
+    // OPTIONS CORS preflight
+    let opt = http.handle(HttpRequest { method: "OPTIONS", path: "/mcp" })
+    assert opt.status == 204u16
+}
