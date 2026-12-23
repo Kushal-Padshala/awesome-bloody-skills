@@ -1,0 +1,156 @@
+/// Newline-delimited JSON-RPC 2.0 framing for the MCP stdio transport.
+///
+/// Pure Blood, zero I/O (`caps: []`). Handles chunked reads, LF and CRLF line endings,
+/// blank-line skipping, embedded-newline stripping on encode, and configurable frame caps.
+namespace mcp;
+
+/// Default maximum stdio message frame size (16 MiB).
+pub const DEFAULT_MAX_STDIO_FRAME_BYTES: u64 = 16_777_216u64;
+
+/// Incremental newline-delimited frame decoder for MCP stdio streams.
+pub struct StdioFramer {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv max_frame_bytes: u64 = DEFAULT_MAX_STDIO_FRAME_BYTES,
+}
+
+pub fn StdioFramer.new() -> StdioFramer {
+    StdioFramer {}
+}
+
+pub fn StdioFramer.with_max_frame_bytes(max_frame_bytes: u64) -> StdioFramer {
+    StdioFramer { max_frame_bytes }
+}
+
+/// Appends raw incoming bytes from stdin into the framing buffer.
+pub fn StdioFramer.push(mut f: StdioFramer, chunk: [u8]) fails { Error } {
+    if f.buf.len() + chunk.len() > f.max_frame_bytes * 2u64 {
+        fail Error.invalid_request("stdio receive buffer exceeded limit")
+    }
+    f.buf.push_bytes(chunk)
+}
+
+/// Extracts the next complete non-empty UTF-8 JSON-RPC line, or `.None` if incomplete.
+///
+/// Strips trailing `\n` and optional `\r`, and skips blank whitespace-only lines.
+pub fn StdioFramer.next_frame(mut f: StdioFramer) -> Option<str> fails { Error } {
+    loop {
+        let view = f.buf.view_of()
+        let nl_pos: Option<u64> = for i in 0..view.len() {
+            if view[i] == 10u8 { // '\n'
+                break Option.Some(i)
+            }
+        } else {
+            Option.None
+        }
+        let end = match nl_pos {
+            .Some(pos) => pos,
+            .None => {
+                if view.len() > f.max_frame_bytes {
+                    fail Error.invalid_request("stdio frame exceeded max_frame_bytes")
+                }
+                return .None
+            }
+        }
+        if end > f.max_frame_bytes {
+            consume_prefix(mut f.buf, end + 1u64)
+            fail Error.invalid_request("stdio frame exceeded max_frame_bytes")
+        }
+        let line_end = if end > 0u64 && view[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let line_bytes = view[0..line_end]
+        let is_blank = for b in line_bytes {
+            if b != 32u8 && b != 9u8 && b != 13u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if is_blank {
+            consume_prefix(mut f.buf, end + 1u64)
+            continue
+        }
+        let line = std.text.from_utf8_slice(line_bytes) catch {
+            std.Malformed { .. } => {
+                consume_prefix(mut f.buf, end + 1u64)
+                fail Error.parse_error("stdio frame contains invalid UTF-8")
+            }
+        }
+        consume_prefix(mut f.buf, end + 1u64)
+        return Option.Some(line)
+    }
+}
+
+/// Flushes any remaining non-empty trailing frame on EOF (when stdin closes without `\n`).
+pub fn StdioFramer.finish(mut f: StdioFramer) -> Option<str> fails { Error } {
+    let view = f.buf.view_of()
+    if view.is_empty() {
+        return .None
+    }
+    let line_end = if view[view.len() - 1u64] == 13u8 { view.len() - 1u64 } else { view.len() }
+    let line_bytes = view[0..line_end]
+    let is_blank = for b in line_bytes {
+        if b != 32u8 && b != 9u8 && b != 13u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_blank {
+        f.buf.clear()
+        return .None
+    }
+    let line = std.text.from_utf8_slice(line_bytes) catch {
+        std.Malformed { .. } => {
+            f.buf.clear()
+            fail Error.parse_error("trailing stdio frame contains invalid UTF-8")
+        }
+    }
+    f.buf.clear()
+    Option.Some(line)
+}
+
+/// Returns the number of buffered unread bytes.
+pub fn StdioFramer.buffered_len(f: StdioFramer) -> u64 {
+    f.buf.len()
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let view = buf.view_of()
+    if count >= view.len() {
+        buf.clear()
+        return ()
+    }
+    let next = std.bytes.Bytes.with_capacity(view.len() - count)
+    next.push_bytes(view[count..view.len()])
+    buf = next
+}
+
+/// Encodes one JSON-RPC message as a single stdio wire line terminated by `\n`.
+///
+/// Any embedded `\r` or `\n` bytes are replaced with spaces per MCP stdio framing rules.
+pub fn encode_stdio_line(msg_json: str) -> std.bytes.Bytes {
+    let src = std.bytes.of_str(msg_json)
+    let out = std.bytes.Bytes.with_capacity(src.len() + 1u64)
+    for b in src {
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(10u8) // '\n'
+    out
+}
+
+/// Processes a single framed stdio line and returns all outbound wire lines
+/// (queued notifications/server-requests first, then the JSON-RPC response line if any).
+pub fn Server.step_stdio_line<H: Handler>(mut srv: Server<H>, line: str) -> Vec<str> {
+    let out = srv.handle_text(line)
+    let lines: Vec<str> = []
+    for msg in out.outbound_messages {
+        lines.push(msg.clone())
+    }
+    if out.response_json is .Some(rj) {
+        lines.push(rj)
+    }
+    lines
+}

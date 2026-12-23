@@ -1,0 +1,429 @@
+/// Sans-I/O Streamable HTTP transport engine for MCP (`2026-07-28` + `2025-03-26`..`2025-11-25`).
+///
+/// Handles:
+/// - `POST` JSON-RPC requests/notifications/batches returning `200 application/json`,
+///   `200 text/event-stream`, or `202 Accepted`
+/// - `GET` standalone SSE stream + `Last-Event-ID` event replay
+/// - `DELETE` session termination (`Mcp-Session-Id`)
+/// - `OPTIONS` CORS preflight when configured
+/// - `Origin` header validation (DNS-rebinding protection)
+/// - `MCP-Protocol-Version` validation
+/// - `Mcp-Method` and `Mcp-Name` (`2026-07-28`) routing header inspection & consistency checks
+/// - `Accept` header validation (`application/json`, `text/event-stream`)
+namespace mcp;
+
+/// Minimal HTTP request envelope (transport-agnostic so any HTTP server can drive it).
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+}
+
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    let want = lower_ascii(name)
+    for h in req.headers {
+        if lower_ascii(h.0) == want {
+            return Option.Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Minimal HTTP response envelope returned by `StreamableHttp.handle`.
+@derive(std.Eq, std.Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: Option<str> = .None,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    /// `true` when the caller should keep the response open as a live SSE stream.
+    pub streaming: bool = false,
+}
+
+pub fn HttpResponse.json(status: u16, move body: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: .Some(MEDIA_TYPE_JSON),
+        body,
+    }
+}
+
+pub fn HttpResponse.sse(status: u16, move body: str, streaming: bool) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: .Some(MEDIA_TYPE_SSE),
+        headers: [("Cache-Control", "no-cache"), ("Connection", "keep-alive")],
+        body,
+        streaming,
+    }
+}
+
+pub fn HttpResponse.empty(status: u16) -> HttpResponse {
+    HttpResponse { status }
+}
+
+pub fn HttpResponse.with_header(move resp: HttpResponse, move key: str, move value: str) -> HttpResponse {
+    let headers = resp.headers
+    headers.push((move key, move value))
+    HttpResponse { headers, ..resp }
+}
+
+/// Configuration for `StreamableHttp`.
+@derive(std.Eq, std.Show)
+pub struct HttpConfig {
+    /// Expected HTTP endpoint path (e.g. `"/mcp"`). Empty matches any path.
+    pub endpoint_path: str = "/mcp",
+    /// Allowed `Origin` header values. Empty allows any origin (disable for strict localhost).
+    pub allowed_origins: Vec<str> = [],
+    /// When `true`, legacy `initialize` allocates an `Mcp-Session-Id` tracked across requests.
+    pub enable_sessions: bool = true,
+    /// When `true`, allow `GET` standalone SSE streams.
+    pub allow_get_sse: bool = true,
+    /// When `true`, allow `DELETE` session termination.
+    pub allow_delete_session: bool = true,
+    /// When `true`, prefer `text/event-stream` when outbound notifications accompany a `POST`.
+    pub sse_for_outbound: bool = true,
+    /// When `true`, echo CORS headers for allowed origins and answer `OPTIONS`.
+    pub enable_cors: bool = false,
+    /// When `true`, reject `POST` bodies whose `Mcp-Method` header disagrees with JSON `method`.
+    pub enforce_routing_headers: bool = true,
+    /// Maximum retained SSE events per `EventStore` for `Last-Event-ID` replay.
+    pub max_replay_events: u64 = 1_024u64,
+}
+
+pub fn HttpConfig.default() -> HttpConfig {
+    HttpConfig {}
+}
+
+/// In-memory session registry tracking active `Mcp-Session-Id` values.
+@derive(std.Eq, std.Show)
+pub struct SessionStore {
+    priv session_ids: Vec<str> = [],
+    priv next_seq: u64 = 1u64,
+}
+
+pub fn SessionStore.new() -> SessionStore {
+    SessionStore {}
+}
+
+pub fn SessionStore.create(mut s: SessionStore) -> str {
+    let id = "mcp-sess-${s.next_seq}"
+    s.next_seq += 1u64
+    s.session_ids.push(id.clone())
+    id
+}
+
+pub fn SessionStore.exists(s: SessionStore, id: str) -> bool {
+    for existing in s.session_ids {
+        if existing == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SessionStore.remove(mut s: SessionStore, id: str) -> bool {
+    let kept: Vec<str> = []
+    let removed = false
+    for existing in s.session_ids {
+        if existing == id {
+            removed = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    s.session_ids = kept
+    removed
+}
+
+pub fn SessionStore.len(s: SessionStore) -> u64 {
+    s.session_ids.len()
+}
+
+/// Sans-I/O Streamable HTTP transport wrapper around an MCP `Server<H>`.
+pub struct StreamableHttp<H: Handler> {
+    pub config: HttpConfig,
+    pub server: Server<H>,
+    pub sessions: SessionStore = SessionStore.new(),
+    pub events: EventStore,
+}
+
+pub fn StreamableHttp.new<H: Handler>(move http_config: HttpConfig, move server: Server<H>) -> StreamableHttp<H> {
+    let events = EventStore.with_capacity(http_config.max_replay_events)
+    StreamableHttp { config: http_config, server, events }
+}
+
+/// Handles one incoming Streamable HTTP request according to both `2026-07-28` and `2025-11-25`.
+pub fn StreamableHttp.handle<H: Handler>(
+    mut transport: StreamableHttp<H>,
+    req: HttpRequest,
+) -> HttpResponse {
+    // Path check
+    if !transport.config.endpoint_path.is_empty() && req.path != transport.config.endpoint_path {
+        return HttpResponse.json(404u16, error_body(ERR_INVALID_REQUEST, "MCP endpoint not found"))
+    }
+
+    // Origin validation (DNS-rebinding protection)
+    let origin_opt = req.header(HEADER_ORIGIN)
+    if origin_opt is .Some(origin) {
+        if !transport.config.allowed_origins.is_empty() && !is_origin_allowed(origin, transport.config.allowed_origins) {
+            return HttpResponse.json(403u16, error_body(ERR_INVALID_REQUEST, "Forbidden origin"))
+        }
+    }
+
+    // CORS preflight
+    if req.method == "OPTIONS" {
+        if !transport.config.enable_cors {
+            return HttpResponse.empty(405u16)
+        }
+        return HttpResponse.empty(204u16)
+            .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Mcp-Method, Mcp-Name")
+    }
+
+    // Protocol version header validation
+    if req.header(HEADER_MCP_PROTOCOL_VERSION) is .Some(pv) {
+        if !is_version_in(pv, transport.server.state.config.supported_versions) {
+            let err = Error.unsupported_protocol_version(pv, transport.server.state.config.supported_versions)
+            return HttpResponse.json(400u16, encode_jsonrpc_http_error(err))
+        }
+    }
+
+    if req.method == "DELETE" {
+        return handle_delete(mut transport, req)
+    }
+    if req.method == "GET" {
+        return handle_get(mut transport, req)
+    }
+    if req.method == "POST" {
+        return handle_post(mut transport, req)
+    }
+
+    HttpResponse.empty(405u16).with_header("Allow", "GET, POST, DELETE")
+}
+
+priv fn handle_delete<H: Handler>(
+    mut transport: StreamableHttp<H>,
+    req: HttpRequest,
+) -> HttpResponse {
+    if !transport.config.allow_delete_session {
+        return HttpResponse.empty(405u16)
+    }
+    let sid = match req.header(HEADER_MCP_SESSION_ID) {
+        .Some(id) => id,
+        .None => return HttpResponse.json(400u16, error_body(ERR_INVALID_REQUEST, "Missing Mcp-Session-Id header")),
+    }
+    if !transport.sessions.remove(sid) {
+        return HttpResponse.json(404u16, error_body(ERR_INVALID_REQUEST, "Session not found"))
+    }
+    HttpResponse.empty(200u16)
+}
+
+priv fn handle_get<H: Handler>(
+    mut transport: StreamableHttp<H>,
+    req: HttpRequest,
+) -> HttpResponse {
+    if !transport.config.allow_get_sse {
+        return HttpResponse.empty(405u16)
+    }
+    if req.header(HEADER_ACCEPT) is .Some(accept) {
+        if !accept_contains(accept, MEDIA_TYPE_SSE) {
+            return HttpResponse.json(406u16, error_body(ERR_INVALID_REQUEST, "GET requires Accept: text/event-stream"))
+        }
+    }
+    let stream_id = match req.header(HEADER_MCP_SESSION_ID) {
+        .Some(sid) => {
+            if transport.config.enable_sessions && !transport.sessions.exists(sid) {
+                return HttpResponse.json(404u16, error_body(ERR_INVALID_REQUEST, "Session not found"))
+            }
+            sid
+        }
+        .None => "default",
+    }
+    let body = std.bytes.Bytes.new()
+    if req.header(HEADER_LAST_EVENT_ID) is .Some(last_id) {
+        let replayed = transport.events.replay_after(last_id)
+        for ev in replayed {
+            body.push_str(encode_sse_event(.Some(ev.id.clone()), .Some(ev.event_type.clone()), ev.data, .None))
+        }
+    }
+    for msg in transport.server.state.drain_outbox() {
+        let eid = transport.events.store(stream_id.clone(), msg.clone())
+        body.push_str(encode_sse_event(.Some(eid), .Some("message"), msg, .None))
+    }
+    let sse_text = body.to_str() catch {
+        std.Malformed { .. } => return HttpResponse.json(500u16, error_body(ERR_INTERNAL_ERROR, "Invalid UTF-8 in SSE stream")),
+    }
+    HttpResponse.sse(200u16, sse_text, true)
+}
+
+priv fn handle_post<H: Handler>(
+    mut transport: StreamableHttp<H>,
+    req: HttpRequest,
+) -> HttpResponse {
+    let accept_header = req.header(HEADER_ACCEPT)
+    let wants_json = match accept_header {
+        .Some(a) => accept_contains(a, MEDIA_TYPE_JSON) || accept_contains(a, "*/*"),
+        .None => true,
+    }
+    let wants_sse = match accept_header {
+        .Some(a) => accept_contains(a, MEDIA_TYPE_SSE) || accept_contains(a, "*/*"),
+        .None => false,
+    }
+    if !wants_json && !wants_sse {
+        return HttpResponse.json(406u16, error_body(ERR_INVALID_REQUEST, "Accept must include application/json or text/event-stream"))
+    }
+
+    // Validate `Mcp-Method` / `Mcp-Name` routing header consistency (`2026-07-28`)
+    let header_method = req.header(HEADER_MCP_METHOD)
+    let body_meta = peek_body_method_and_name(req.body)
+    let is_init = body_meta.0 == .Some(METHOD_INITIALIZE)
+    if transport.config.enforce_routing_headers {
+        if header_method is .Some(hm) {
+            if body_meta.0 is .Some(bm) {
+                if hm != bm {
+                    return HttpResponse.json(400u16, error_body(ERR_INVALID_REQUEST, "Mcp-Method header does not match JSON-RPC method"))
+                }
+            }
+        }
+        if req.header(HEADER_MCP_NAME) is .Some(hn) {
+            if body_meta.1 is .Some(bn) {
+                if hn != bn {
+                    return HttpResponse.json(400u16, error_body(ERR_INVALID_REQUEST, "Mcp-Name header does not match target name"))
+                }
+            }
+        }
+    }
+
+    // Check existing session ID if provided (legacy stateful mode)
+    let provided_session = req.header(HEADER_MCP_SESSION_ID)
+    if transport.config.enable_sessions && !is_init {
+        if provided_session is .Some(sid) {
+            if !transport.sessions.exists(sid) {
+                return HttpResponse.json(404u16, error_body(ERR_INVALID_REQUEST, "Session not found"))
+            }
+        }
+    }
+
+    let out = transport.server.handle_text(req.body)
+
+    // Allocate a session ID on successful legacy `initialize`
+    let issued_session: Option<str> = if transport.config.enable_sessions && is_init && out.response_json is .Some(_) {
+        Option.Some(transport.sessions.create())
+    } else {
+        Option.None
+    }
+
+    let stream_id = match issued_session {
+        .Some(s) => s.clone(),
+        .None => provided_session ?? "default",
+    }
+
+    // Notification-only POST -> 202 Accepted
+    if out.response_json is .None && !out.open_subscription_stream {
+        let resp = HttpResponse.empty(202u16)
+        return attach_session(move resp, issued_session)
+    }
+
+    // Decide SSE vs JSON response
+    let use_sse = out.open_subscription_stream
+        || (transport.config.sse_for_outbound && wants_sse && !out.outbound_messages.is_empty())
+
+    let resp = if use_sse {
+        let buf = std.bytes.Bytes.new()
+        for msg in out.outbound_messages {
+            let eid = transport.events.store(stream_id.clone(), msg.clone())
+            buf.push_str(encode_sse_event(.Some(eid), .Some("message"), msg, .None))
+        }
+        if out.response_json is .Some(rj) {
+            let eid = transport.events.store(stream_id, rj.clone())
+            buf.push_str(encode_sse_event(.Some(eid), .Some("message"), rj, .None))
+        }
+        let body = buf.to_str() catch {
+            std.Malformed { .. } => return HttpResponse.json(500u16, error_body(ERR_INTERNAL_ERROR, "Invalid UTF-8 in SSE stream")),
+        }
+        HttpResponse.sse(200u16, body, out.open_subscription_stream)
+    } else {
+        let json_body = out.response_json ?? "{}"
+        HttpResponse.json(200u16, json_body)
+    }
+
+    let with_sess = attach_session(move resp, issued_session)
+    if body_meta.0 is .Some(m) {
+        let with_m = with_sess.with_header(HEADER_MCP_METHOD.clone(), m.clone())
+        match body_meta.1 {
+            .Some(n) => with_m.with_header(HEADER_MCP_NAME.clone(), n.clone()),
+            .None => with_m,
+        }
+    } else {
+        with_sess
+    }
+}
+
+priv fn attach_session(move resp: HttpResponse, issued: Option<str>) -> HttpResponse {
+    match issued {
+        .Some(sid) => resp.with_header(HEADER_MCP_SESSION_ID.clone(), sid.clone()),
+        .None => resp,
+    }
+}
+
+priv fn peek_body_method_and_name(body: str) -> (Option<str>, Option<str>) {
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => return (.None, .None) }
+    let root = doc.root()
+    if !root.is_object() {
+        return (.None, .None)
+    }
+    let method: Option<str> = match root.get("method") {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let name: Option<str> = match root.get("params") {
+        .Some(p) => match p.get("name") {
+            .Some(n) => n.as_str(),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    (method, name)
+}
+
+priv fn is_origin_allowed(origin: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == origin || a == "*" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn accept_contains(header: str, media_type: str) -> bool {
+    lower_ascii(header).contains(lower_ascii(media_type))
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn error_body(code: i32, move message: str) -> str {
+    let err = jsonrpc.RpcError.new(code, message)
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(jsonrpc.Id.null(), err, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}" }
+}
+
+priv fn encode_jsonrpc_http_error(err: Error) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(jsonrpc.Id.null(), err.to_rpc_error(), mut out)
+    out.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}" }
+}
