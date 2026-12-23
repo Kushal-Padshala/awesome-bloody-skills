@@ -1,0 +1,448 @@
+/// Server runtime state: lifecycle, subscriptions, cancellations, tasks, logging, and outbox.
+///
+/// Pure Blood, zero I/O, zero `unsafe` (`caps: []`). Shared by both stdio and Streamable HTTP
+/// transports (each HTTP session or stateless call owns or shares a `ServerState`).
+namespace mcp;
+
+/// Lifecycle phase of a stateful MCP session.
+@derive(Copy, std.Eq, std.Show)
+pub enum LifecyclePhase {
+    Uninitialized,
+    Initializing,
+    Initialized,
+}
+
+/// Server configuration passed when constructing a `Server`.
+@derive(std.Eq, std.Show)
+pub struct ServerConfig {
+    pub info: Implementation,
+    pub capabilities: ServerCapabilities,
+    pub instructions: Option<str> = .None,
+    pub supported_versions: Vec<str> = supported_protocol_versions(),
+    pub default_log_level: LogLevel = .Info,
+    pub page_size: u64 = DEFAULT_PAGE_SIZE,
+    /// When `true`, reject stateful operational requests before `initialize` completes.
+    /// Stateless `2026-07-28` requests carrying `_meta.protocolVersion` always proceed.
+    pub enforce_initialize: bool = false,
+}
+
+pub fn ServerConfig.new(move info: Implementation, move capabilities: ServerCapabilities) -> ServerConfig {
+    ServerConfig { info, capabilities }
+}
+
+pub fn ServerConfig.with_instructions(move config: ServerConfig, move instructions: str) -> ServerConfig {
+    ServerConfig { instructions: .Some(instructions), ..config }
+}
+
+pub fn ServerConfig.with_page_size(move config: ServerConfig, page_size: u64) -> ServerConfig {
+    ServerConfig { page_size, ..config }
+}
+
+pub fn ServerConfig.with_enforce_initialize(move config: ServerConfig, enforce: bool) -> ServerConfig {
+    ServerConfig { enforce_initialize: enforce, ..config }
+}
+
+/// In-memory task registry supporting both `2025-11-25` tasks and `2026-07-28` task extension.
+@derive(std.Eq, std.Show)
+pub struct TaskStore {
+    priv tasks: Vec<Task> = [],
+    priv next_seq: u64 = 1u64,
+}
+
+pub fn TaskStore.new() -> TaskStore {
+    TaskStore {}
+}
+
+pub fn TaskStore.create(
+    mut s: TaskStore,
+    move created_at: str,
+    ttl_ms: Option<u64>,
+    poll_interval_ms: Option<u64>,
+    move status_message: Option<str>,
+) -> Task {
+    let id = "task-${s.next_seq}"
+    s.next_seq += 1u64
+    let task = Task {
+        task_id: id,
+        status: .Working,
+        status_message,
+        created_at: created_at.clone(),
+        last_updated_at: created_at,
+        ttl_ms,
+        poll_interval_ms,
+    }
+    s.tasks.push(task.clone())
+    task
+}
+
+pub fn TaskStore.get(s: TaskStore, task_id: str) -> Option<Task> {
+    for t in s.tasks {
+        if t.task_id == task_id {
+            return Option.Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn TaskStore.list(s: TaskStore, cursor: Option<str>, page_size: u64) -> Page<Task> fails { Error } {
+    let bounds = paginate_bounds(s.tasks.len(), cursor, page_size)?
+    let items: Vec<Task> = []
+    let i = bounds.0
+    while i < bounds.1 {
+        items.push(s.tasks[i].clone())
+        i += 1u64
+    }
+    Page { items, next_cursor: bounds.2 }
+}
+
+pub fn TaskStore.update(
+    mut s: TaskStore,
+    task_id: str,
+    status: TaskStatus,
+    move updated_at: str,
+    move status_message: Option<str>,
+    move result_json: Option<str>,
+    move error: Option<Error>,
+) -> Task fails { Error } {
+    let i: u64 = 0u64
+    while i < s.tasks.len() {
+        if s.tasks[i].task_id == task_id {
+            let cur = s.tasks[i].clone()
+            if cur.status.is_terminal() {
+                fail Error.invalid_params("task '$task_id' is already in terminal state '${cur.status.as_str()}'")
+            }
+            let next = Task {
+                task_id: cur.task_id,
+                status,
+                status_message,
+                created_at: cur.created_at,
+                last_updated_at: updated_at,
+                ttl_ms: cur.ttl_ms,
+                poll_interval_ms: cur.poll_interval_ms,
+                result_json,
+                error,
+                meta_json: cur.meta_json,
+            }
+            s.tasks[i] = next.clone()
+            return next
+        }
+        i += 1u64
+    }
+    fail Error.invalid_params("unknown taskId: $task_id")
+}
+
+pub fn TaskStore.cancel(
+    mut s: TaskStore,
+    task_id: str,
+    move updated_at: str,
+    move reason: Option<str>,
+) -> Task fails { Error } {
+    s.update(task_id, .Cancelled, move updated_at, move reason, .None, .None)?
+}
+
+/// Active subscription state for a connection or `subscriptions/listen` filter.
+@derive(std.Eq, std.Show)
+pub struct Subscriptions {
+    pub tools_list_changed: bool = false,
+    pub prompts_list_changed: bool = false,
+    pub resources_list_changed: bool = false,
+    pub resource_uris: Vec<str> = [],
+}
+
+pub fn Subscriptions.new() -> Subscriptions {
+    Subscriptions {}
+}
+
+pub fn Subscriptions.subscribe_uri(mut s: Subscriptions, uri: str) {
+    for existing in s.resource_uris {
+        if existing == uri {
+            return ()
+        }
+    }
+    s.resource_uris.push(uri.clone())
+}
+
+pub fn Subscriptions.unsubscribe_uri(mut s: Subscriptions, uri: str) {
+    let next: Vec<str> = []
+    for existing in s.resource_uris {
+        if existing != uri {
+            next.push(existing.clone())
+        }
+    }
+    s.resource_uris = next
+}
+
+pub fn Subscriptions.is_subscribed_uri(s: Subscriptions, uri: str) -> bool {
+    for existing in s.resource_uris {
+        if existing == uri {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Subscriptions.apply_filter(mut s: Subscriptions, filter: SubscriptionFilter) {
+    s.tools_list_changed = filter.tools_list_changed
+    s.prompts_list_changed = filter.prompts_list_changed
+    s.resources_list_changed = filter.resources_list_changed
+    s.resource_uris = filter.resource_subscriptions.clone()
+}
+
+/// Complete mutable server state shared across requests on a connection or session.
+@derive(std.Eq, std.Show)
+pub struct ServerState {
+    pub config: ServerConfig,
+    pub phase: LifecyclePhase = .Uninitialized,
+    pub negotiated_version: Option<str> = .None,
+    pub client_capabilities: ClientCapabilities = ClientCapabilities.default(),
+    pub client_info: Option<Implementation> = .None,
+    pub log_level: LogLevel = .Info,
+    pub subscriptions: Subscriptions = Subscriptions.new(),
+    pub tasks: TaskStore = TaskStore.new(),
+    priv cancelled_ids: Vec<jsonrpc.Id> = [],
+    priv pending_server_requests: Vec<jsonrpc.Id> = [],
+    priv next_server_req_id: i64 = 1i64,
+    /// Queued outbound JSON-RPC messages (notifications and server→client requests).
+    priv outbox: Vec<str> = [],
+    /// Set to `true` when the client invokes `subscriptions/listen` (`2026-07-28`).
+    pub listening_subscriptions: bool = false,
+}
+
+pub fn ServerState.new(move config: ServerConfig) -> ServerState {
+    let log_level = config.default_log_level
+    ServerState { config, log_level }
+}
+
+/// Marks a request ID as cancelled by `notifications/cancelled`.
+pub fn ServerState.mark_cancelled(mut st: ServerState, id: jsonrpc.Id) {
+    for existing in st.cancelled_ids {
+        if existing == id {
+            return ()
+        }
+    }
+    st.cancelled_ids.push(id.clone())
+}
+
+/// Returns `true` if `id` has been cancelled.
+pub fn ServerState.is_cancelled(st: ServerState, id: jsonrpc.Id) -> bool {
+    for existing in st.cancelled_ids {
+        if existing == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes `id` from the cancellation set once handling completes.
+pub fn ServerState.clear_cancelled(mut st: ServerState, id: jsonrpc.Id) {
+    let kept: Vec<jsonrpc.Id> = []
+    for existing in st.cancelled_ids {
+        if existing != id {
+            kept.push(existing.clone())
+        }
+    }
+    st.cancelled_ids = kept
+}
+
+/// Queues a raw pre-encoded JSON-RPC message on the outbound queue.
+pub fn ServerState.enqueue_raw(mut st: ServerState, move msg_json: str) {
+    st.outbox.push(msg_json)
+}
+
+/// Drains and returns all queued outbound JSON-RPC messages in FIFO order.
+pub fn ServerState.drain_outbox(mut st: ServerState) -> Vec<str> {
+    std.mem.take(mut st.outbox)
+}
+
+/// Returns the number of queued outbound messages waiting to be flushed.
+pub fn ServerState.outbox_len(st: ServerState) -> u64 {
+    st.outbox.len()
+}
+
+/// Enqueues a JSON-RPC notification with optional raw JSON `params`.
+pub fn ServerState.queue_notification(mut st: ServerState, method: str, params_json: Option<str>) {
+    let out = std.bytes.Bytes.new()
+    let _ = try {
+        jsonrpc.encode_notification_raw_into(method, params_json, mut out)?
+    } catch {
+        jsonrpc.Error { .. } => {
+            jsonrpc.encode_notification_no_params_into(method, mut out)
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => return () }
+    st.outbox.push(s)
+}
+
+/// Emits `notifications/message` if `level` meets `effective_threshold`.
+pub fn ServerState.queue_log(
+    mut st: ServerState,
+    effective_threshold: LogLevel,
+    level: LogLevel,
+    move logger: Option<str>,
+    move data_json: str,
+) {
+    if !st.config.capabilities.logging {
+        return ()
+    }
+    if !effective_threshold.allows(level) {
+        return ()
+    }
+    let payload = encode_log_message_params(LogMessageParams { level, logger, data_json })
+    st.queue_notification(METHOD_NOTIFICATIONS_MESSAGE, .Some(payload))
+}
+
+/// Emits `notifications/progress` for an originating request's `ProgressToken`.
+pub fn ServerState.queue_progress(mut st: ServerState, params: ProgressParams) {
+    let payload = encode_progress_params(params)
+    st.queue_notification(METHOD_NOTIFICATIONS_PROGRESS, .Some(payload))
+}
+
+/// Emits `notifications/resources/updated` if the client subscribed to `uri`.
+pub fn ServerState.queue_resource_updated(mut st: ServerState, uri: str) {
+    if st.subscriptions.is_subscribed_uri(uri) {
+        let payload = encode_resource_updated_params(uri)
+        st.queue_notification(METHOD_NOTIFICATIONS_RESOURCES_UPDATED, .Some(payload))
+    }
+}
+
+/// Emits `notifications/resources/list_changed` when capability is advertised.
+pub fn ServerState.queue_resources_list_changed(mut st: ServerState) {
+    if st.config.capabilities.resources is .Some(rc) {
+        if rc.list_changed {
+            st.queue_notification(METHOD_NOTIFICATIONS_RESOURCES_LIST_CHANGED, .None)
+        }
+    }
+}
+
+/// Emits `notifications/tools/list_changed` when capability is advertised.
+pub fn ServerState.queue_tools_list_changed(mut st: ServerState) {
+    if st.config.capabilities.tools is .Some(tc) {
+        if tc.list_changed {
+            st.queue_notification(METHOD_NOTIFICATIONS_TOOLS_LIST_CHANGED, .None)
+        }
+    }
+}
+
+/// Emits `notifications/prompts/list_changed` when capability is advertised.
+pub fn ServerState.queue_prompts_list_changed(mut st: ServerState) {
+    if st.config.capabilities.prompts is .Some(pc) {
+        if pc.list_changed {
+            st.queue_notification(METHOD_NOTIFICATIONS_PROMPTS_LIST_CHANGED, .None)
+        }
+    }
+}
+
+/// Emits `notifications/tasks/status` for task updates.
+pub fn ServerState.queue_task_status(mut st: ServerState, task: Task) {
+    let payload = encode_task(task)
+    st.queue_notification(METHOD_NOTIFICATIONS_TASKS_STATUS, .Some(payload))
+}
+
+/// Emits `notifications/elicitation/complete` when an out-of-band URL elicitation finishes.
+pub fn ServerState.queue_elicitation_complete(mut st: ServerState, elicitation_id: str) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("elicitationId", elicitation_id)
+    w.end_object()
+    st.queue_notification(METHOD_NOTIFICATIONS_ELICITATION_COMPLETE, .Some(w.finish()))
+}
+
+priv fn alloc_server_request_id(mut st: ServerState) -> jsonrpc.Id {
+    let id = jsonrpc.Id.int(st.next_server_req_id)
+    st.next_server_req_id += 1i64
+    st.pending_server_requests.push(id.clone())
+    id
+}
+
+/// Queues a server→client `roots/list` request (stateful legacy mode) and returns its ID.
+pub fn ServerState.queue_roots_list_request(mut st: ServerState) -> jsonrpc.Id fails { Error } {
+    if st.client_capabilities.roots is .None {
+        fail Error.invalid_request("client does not advertise roots capability")
+    }
+    let id = alloc_server_request_id(mut st)
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_no_params_into(id, METHOD_ROOTS_LIST, mut out)
+    let encoded = out.to_str() catch {
+        std.Malformed { .. } => fail Error.internal_error("failed to encode roots/list request as UTF-8"),
+    }
+    st.outbox.push(encoded)
+    id
+}
+
+/// Queues a server→client `sampling/createMessage` request and returns its ID.
+pub fn ServerState.queue_sampling_request(
+    mut st: ServerState,
+    params: CreateMessageParams,
+) -> jsonrpc.Id fails { Error } {
+    let sc = match st.client_capabilities.sampling {
+        .Some(c) => c,
+        .None => fail Error.invalid_request("client does not advertise sampling capability"),
+    }
+    if !params.tools.is_empty() && !sc.tools {
+        fail Error.invalid_request("client sampling capability does not include tools")
+    }
+    let id = alloc_server_request_id(mut st)
+    let raw_params = encode_create_message_params(params)
+    let out = std.bytes.Bytes.new()
+    let _ = try {
+        jsonrpc.encode_request_raw_into(id, METHOD_SAMPLING_CREATE_MESSAGE, .Some(raw_params), mut out)?
+    } catch {
+        jsonrpc.Error { .. } => fail Error.internal_error("failed to encode sampling request"),
+    }
+    let encoded = out.to_str() catch {
+        std.Malformed { .. } => fail Error.internal_error("failed to encode sampling request as UTF-8"),
+    }
+    st.outbox.push(encoded)
+    id
+}
+
+/// Queues a server→client `elicitation/create` request and returns its ID.
+pub fn ServerState.queue_elicitation_request(
+    mut st: ServerState,
+    params: ElicitParams,
+) -> jsonrpc.Id fails { Error } {
+    let ec = match st.client_capabilities.elicitation {
+        .Some(c) => c,
+        .None => fail Error.invalid_request("client does not advertise elicitation capability"),
+    }
+    match params.mode {
+        .Form { .. } => {
+            if !ec.form {
+                fail Error.invalid_request("client elicitation capability does not support form mode")
+            }
+        }
+        .Url { .. } => {
+            if !ec.url {
+                fail Error.invalid_request("client elicitation capability does not support url mode")
+            }
+        }
+    }
+    let id = alloc_server_request_id(mut st)
+    let raw_params = encode_elicit_params(params)
+    let out = std.bytes.Bytes.new()
+    let _ = try {
+        jsonrpc.encode_request_raw_into(id, METHOD_ELICITATION_CREATE, .Some(raw_params), mut out)?
+    } catch {
+        jsonrpc.Error { .. } => fail Error.internal_error("failed to encode elicitation request"),
+    }
+    let encoded = out.to_str() catch {
+        std.Malformed { .. } => fail Error.internal_error("failed to encode elicitation request as UTF-8"),
+    }
+    st.outbox.push(encoded)
+    id
+}
+
+/// Marks a server→client request ID as completed once its response arrives.
+pub fn ServerState.complete_server_request(mut st: ServerState, id: jsonrpc.Id) -> bool {
+    let kept: Vec<jsonrpc.Id> = []
+    let found = false
+    for existing in st.pending_server_requests {
+        if existing == id {
+            found = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    st.pending_server_requests = kept
+    found
+}
