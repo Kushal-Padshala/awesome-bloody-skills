@@ -1,0 +1,9 @@
+namespace mcp
+
+pub fn greet() -> str {
+    "hello from mcp\n"
+}
+
+test "greets" {
+    assert greet() == "hello from mcp\n"
+}
