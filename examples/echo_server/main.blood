@@ -1,0 +1,177 @@
+/// Reference MCP server written in pure Blood (`stdio` transport).
+///
+/// Demonstrates tools with `inputSchema`/`outputSchema`/`structuredContent`, static &
+/// RFC 6570 URI-template resources, prompts, completions, logging, progress, MRTR
+/// `input_required`, and async tasks.
+namespace echo_server;
+
+priv struct DemoHandler {
+    priv catalog: mcp.Catalog,
+}
+
+impl mcp.Handler for DemoHandler {
+    fn list_tools(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        cursor: Option<str>,
+    ) -> mcp.Page<mcp.Tool> fails { mcp.Error } {
+        h.catalog.list_tools(cursor, st.config.page_size)?
+    }
+
+    fn call_tool(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        params: mcp.CallToolParams,
+    ) -> mcp.CallOutcome fails { mcp.Error } {
+        let _ = h.catalog.validate_tool_call(params)?
+        if params.name == "echo" {
+            let doc = std.json.Doc.parse(params.arguments_json) catch {
+                std.json.Bad { .. } => fail mcp.Error.invalid_params("arguments must be valid JSON"),
+            }
+            let message = match doc.root().get("message") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            st.queue_log(ctx.effective_log_level, .Info, .Some("echo"), "\"serving echo\"")
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("echoed", message)
+            w.field_u64("length", message.len())
+            w.end_object()
+            return mcp.CallOutcome.Result {
+                result: mcp.CallToolResult.structured([mcp.ContentBlock.text(message)], w.finish()),
+            }
+        }
+        fail mcp.Error.invalid_params("unknown tool: ${params.name}")
+    }
+
+    fn list_resources(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        cursor: Option<str>,
+    ) -> mcp.Page<mcp.Resource> fails { mcp.Error } {
+        h.catalog.list_resources(cursor, st.config.page_size)?
+    }
+
+    fn list_resource_templates(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        cursor: Option<str>,
+    ) -> mcp.Page<mcp.ResourceTemplate> fails { mcp.Error } {
+        h.catalog.list_templates(cursor, st.config.page_size)?
+    }
+
+    fn read_resource(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        uri: str,
+    ) -> mcp.ReadResourceResult fails { mcp.Error } {
+        if h.catalog.read_static_resource(uri) is .Some(rc) {
+            return mcp.ReadResourceResult.single(rc)
+        }
+        if h.catalog.match_template(uri) is .Some(m) {
+            let value = if m.1.is_empty() { "" } else { m.1[0].1 }
+            return mcp.ReadResourceResult.single(
+                mcp.ResourceContent.text(uri.clone(), "Template '${m.0}' matched: $value", .Some("text/plain")),
+            )
+        }
+        fail mcp.Error.resource_not_found(uri)
+    }
+
+    fn list_prompts(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        cursor: Option<str>,
+    ) -> mcp.Page<mcp.Prompt> fails { mcp.Error } {
+        h.catalog.list_prompts(cursor, st.config.page_size)?
+    }
+
+    fn get_prompt(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        params: mcp.GetPromptParams,
+    ) -> mcp.GetPromptResult fails { mcp.Error } {
+        if params.name == "greet" {
+            let who = for p in params.arguments {
+                if p.0 == "name" { break p.1 }
+            } else { "world" }
+            return mcp.GetPromptResult {
+                description: .Some("Generate a greeting"),
+                messages: [mcp.PromptMessage.user_text("Write a crisp greeting for $who.")],
+            }
+        }
+        fail mcp.Error.invalid_params("unknown prompt: ${params.name}")
+    }
+
+    fn complete(
+        mut h: DemoHandler,
+        mut st: mcp.ServerState,
+        ctx: mcp.RequestContext,
+        params: mcp.CompleteParams,
+    ) -> mcp.CompletionResult fails { mcp.Error } {
+        let key = match params.target {
+            .Prompt { name, .. } => "$name:${params.argument.name}",
+            .Resource { uri } => "$uri:${params.argument.name}",
+        }
+        h.catalog.complete(key, params.argument.value)
+    }
+}
+
+priv fn build_catalog() -> mcp.Catalog {
+    mcp.Catalog.new()
+        .add_tool(
+            mcp.Tool.new("echo", "Echo a message back with structured metadata")
+                .with_title("Echo")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("message", "Text to echo back", true)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_output_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("echoed", "Echoed text", true)
+                        .integer_prop("length", "Byte length", true)
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations {
+                    read_only_hint: .Some(true),
+                    idempotent_hint: .Some(true),
+                }),
+        )
+        .add_resource(
+            mcp.Resource.new("mem://info", "info"),
+            mcp.ResourceContent.text("mem://info", "Blood MCP Server SDK v${mcp.sdk_version()}", .Some("text/plain")),
+        )
+        .add_resource_template(mcp.ResourceTemplate.new("mem://notes/{id}", "note"))
+        .add_prompt(mcp.Prompt {
+            name: "greet",
+            description: .Some("Draft a greeting"),
+            arguments: [mcp.PromptArgument.new("name", "Recipient name", true)],
+        })
+        .add_completions("greet:name", ["Ada", "Grace", "Linus"])
+        .with_tasks(true)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        let catalog = build_catalog()
+        let config = catalog
+            .to_config(mcp.Implementation.new("blood-echo-mcp", mcp.sdk_version()))
+            .with_instructions("Example MCP server written in pure Blood.")
+        let server = mcp.Server.new(config, DemoHandler { catalog })
+        try {
+            mcp_stdio.serve(mut server)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+}

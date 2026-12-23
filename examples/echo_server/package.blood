@@ -1,0 +1,11 @@
+Package {
+    name: "echo_server"
+    version: "0.1.0"
+    entry: "echo_server.main"
+    caps: [.Stdio]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [] }
+        Dep { name: "mcp_stdio", source: .Path { path: "../../pkg/mcp_stdio" }, caps: [.Stdio] }
+    ]
+}

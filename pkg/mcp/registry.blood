@@ -1,0 +1,212 @@
+/// High-level declarative catalog helpers for building MCP servers idiomatically in Blood.
+///
+/// Since Blood closures are second-class (cannot be stored in structs), `Catalog` stores
+/// tool, resource, resource-template, prompt, and completion definitions as pure data and
+/// provides one-line auto-capability derivation, auto-pagination, auto-JSON-Schema validation,
+/// and auto-RFC-6570 URI-template matching for any `Handler` implementation.
+namespace mcp;
+
+/// Declarative collection of MCP tools, resources, templates, prompts, and static values.
+@derive(std.Eq, std.Show)
+pub struct Catalog {
+    pub tools: Vec<Tool> = [],
+    pub resources: Vec<Resource> = [],
+    pub resource_templates: Vec<ResourceTemplate> = [],
+    pub prompts: Vec<Prompt> = [],
+    priv static_resources: Vec<ResourceContent> = [],
+    priv completions: Vec<(str, Vec<str>)> = [],
+    pub enable_logging: bool = true,
+    pub enable_tasks: bool = false,
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog {}
+}
+
+pub fn Catalog.add_tool(move c: Catalog, move tool: Tool) -> Catalog {
+    let tools = c.tools
+    tools.push(tool)
+    Catalog { tools, ..c }
+}
+
+pub fn Catalog.add_resource(
+    move c: Catalog,
+    move resource: Resource,
+    move content: ResourceContent,
+) -> Catalog {
+    let resources = c.resources
+    let static_resources = c.static_resources
+    resources.push(resource)
+    static_resources.push(content)
+    Catalog { resources, static_resources, ..c }
+}
+
+pub fn Catalog.add_resource_template(move c: Catalog, move tpl: ResourceTemplate) -> Catalog {
+    let resource_templates = c.resource_templates
+    resource_templates.push(tpl)
+    Catalog { resource_templates, ..c }
+}
+
+pub fn Catalog.add_prompt(move c: Catalog, move prompt: Prompt) -> Catalog {
+    let prompts = c.prompts
+    prompts.push(prompt)
+    Catalog { prompts, ..c }
+}
+
+pub fn Catalog.add_completions(move c: Catalog, move key: str, move values: Vec<str>) -> Catalog {
+    let completions = c.completions
+    completions.push((key, values))
+    Catalog { completions, ..c }
+}
+
+pub fn Catalog.with_tasks(move c: Catalog, enabled: bool) -> Catalog {
+    Catalog { enable_tasks: enabled, ..c }
+}
+
+pub fn Catalog.with_logging(move c: Catalog, enabled: bool) -> Catalog {
+    Catalog { enable_logging: enabled, ..c }
+}
+
+/// Automatically derives advertised `ServerCapabilities` from registered items.
+pub fn Catalog.derive_capabilities(c: Catalog) -> ServerCapabilities {
+    let tools: Option<ListChangedCap> = if c.tools.is_empty() {
+        Option.None
+    } else {
+        Option.Some(ListChangedCap { list_changed: true })
+    }
+    let resources: Option<ResourcesCap> = if c.resources.is_empty() && c.resource_templates.is_empty() {
+        Option.None
+    } else {
+        Option.Some(ResourcesCap { subscribe: true, list_changed: true })
+    }
+    let prompts: Option<ListChangedCap> = if c.prompts.is_empty() {
+        Option.None
+    } else {
+        Option.Some(ListChangedCap { list_changed: true })
+    }
+    let tasks: Option<TasksCap> = if c.enable_tasks {
+        Option.Some(TasksCap {
+            list: true,
+            cancel: true,
+            tools_call: !c.tools.is_empty(),
+        })
+    } else {
+        Option.None
+    }
+    ServerCapabilities {
+        logging: c.enable_logging,
+        completions: !c.completions.is_empty(),
+        tools,
+        resources,
+        prompts,
+        tasks,
+    }
+}
+
+/// Builds a `ServerConfig` from this catalog's auto-derived capabilities.
+pub fn Catalog.to_config(c: Catalog, move info: Implementation) -> ServerConfig {
+    ServerConfig.new(info, c.derive_capabilities())
+}
+
+/// Returns a paginated slice of registered tools.
+pub fn Catalog.list_tools(c: Catalog, cursor: Option<str>, page_size: u64) -> Page<Tool> fails { Error } {
+    let b = paginate_bounds(c.tools.len(), cursor, page_size)?
+    let items: Vec<Tool> = []
+    let i = b.0
+    while i < b.1 {
+        items.push(c.tools[i].clone())
+        i += 1u64
+    }
+    Page { items, next_cursor: b.2 }
+}
+
+/// Looks up a registered tool by name and validates `params.arguments_json` against its `inputSchema`.
+pub fn Catalog.validate_tool_call(c: Catalog, params: CallToolParams) -> Tool fails { Error } {
+    for t in c.tools {
+        if t.name == params.name {
+            validate_json_schema(t.input_schema_json, params.arguments_json)?
+            return t.clone()
+        }
+    }
+    fail Error.invalid_params("unknown tool: ${params.name}")
+}
+
+/// Returns a paginated slice of registered concrete resources.
+pub fn Catalog.list_resources(c: Catalog, cursor: Option<str>, page_size: u64) -> Page<Resource> fails { Error } {
+    let b = paginate_bounds(c.resources.len(), cursor, page_size)?
+    let items: Vec<Resource> = []
+    let i = b.0
+    while i < b.1 {
+        items.push(c.resources[i].clone())
+        i += 1u64
+    }
+    Page { items, next_cursor: b.2 }
+}
+
+/// Returns a paginated slice of registered URI templates.
+pub fn Catalog.list_templates(c: Catalog, cursor: Option<str>, page_size: u64) -> Page<ResourceTemplate> fails { Error } {
+    let b = paginate_bounds(c.resource_templates.len(), cursor, page_size)?
+    let items: Vec<ResourceTemplate> = []
+    let i = b.0
+    while i < b.1 {
+        items.push(c.resource_templates[i].clone())
+        i += 1u64
+    }
+    Page { items, next_cursor: b.2 }
+}
+
+/// Looks up a static resource by exact URI.
+pub fn Catalog.read_static_resource(c: Catalog, uri: str) -> Option<ResourceContent> {
+    for rc in c.static_resources {
+        let rc_uri = match rc {
+            .Text { uri: u, .. } => u,
+            .Blob { uri: u, .. } => u,
+        }
+        if rc_uri == uri {
+            return Option.Some(rc.clone())
+        }
+    }
+    .None
+}
+
+/// Matches `uri` against registered `ResourceTemplate`s, returning `(template_name, captures)`.
+pub fn Catalog.match_template(c: Catalog, uri: str) -> Option<(str, Vec<(str, str)>)> {
+    for tpl in c.resource_templates {
+        let parsed = try {
+            UriTemplate.parse(tpl.uri_template)?
+        } catch {
+            Error { .. } => continue,
+        }
+        if parsed.match_uri(uri) is .Some(pairs) {
+            return Option.Some((tpl.name.clone(), pairs))
+        }
+    }
+    .None
+}
+
+/// Returns a paginated slice of registered prompts.
+pub fn Catalog.list_prompts(c: Catalog, cursor: Option<str>, page_size: u64) -> Page<Prompt> fails { Error } {
+    let b = paginate_bounds(c.prompts.len(), cursor, page_size)?
+    let items: Vec<Prompt> = []
+    let i = b.0
+    while i < b.1 {
+        items.push(c.prompts[i].clone())
+        i += 1u64
+    }
+    Page { items, next_cursor: b.2 }
+}
+
+/// Prefix-filters registered completion candidates for `key` (e.g. `"prompt:greet:lang"`).
+pub fn Catalog.complete(c: Catalog, key: str, prefix: str) -> CompletionResult {
+    let matched: Vec<str> = []
+    for entry in c.completions {
+        if entry.0 == key {
+            for cand in entry.1 {
+                if cand.starts_with(prefix) {
+                    matched.push(cand.clone())
+                }
+            }
+        }
+    }
+    CompletionResult.of(move matched)
+}

@@ -1,0 +1,244 @@
+/// Minimal-capability live HTTP/1.1 + SSE server adapter for `mcp.StreamableHttp<H>`.
+///
+/// Uses only `std.sys.Net` (`caps: [.Net]`) — zero external HTTP/TLS dependencies, zero `.Fs`
+/// or `.Process` grants required. Suitable for local/internal MCP endpoints and sitting behind
+/// a TLS-terminating reverse proxy.
+namespace mcp_http;
+
+/// Default maximum incoming HTTP request size (16 MiB).
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 16_777_216u64;
+
+/// Parses a complete raw HTTP/1.1 request message into `mcp.HttpRequest`.
+///
+/// Returns `.None` when headers are still incomplete; fails with `mcp.Error` on malformed input.
+pub fn parse_http_request(raw: [u8]) -> Option<mcp.HttpRequest> fails { mcp.Error } {
+    let header_end: Option<u64> = find_crlf_crlf(raw)
+    let split = match header_end {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..split]) catch {
+        std.Malformed { .. } => fail mcp.Error.invalid_request("HTTP headers contain invalid UTF-8"),
+    }
+    let lines = head_str.lines()
+    if lines.is_empty() {
+        fail mcp.Error.invalid_request("empty HTTP request")
+    }
+    let req_parts = lines[0].trim().split(" ")
+    if req_parts.len() < 2 {
+        fail mcp.Error.invalid_request("malformed HTTP request line")
+    }
+    let method = req_parts[0].clone()
+    let raw_target = req_parts[1]
+    let path_end = raw_target.find("?") catch { NotFound => raw_target.len() }
+    let tb = std.bytes.of_str(raw_target)
+    let path = std.text.from_utf8_slice(tb[0..path_end]) catch {
+        std.Malformed { .. } => raw_target.clone(),
+    }
+
+    let headers: Vec<(str, str)> = []
+    let content_len: u64 = 0u64
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = line.find(":") catch { NotFound => fail mcp.Error.invalid_request("malformed HTTP header line") }
+            let lb = std.bytes.of_str(line)
+            let key = std.text.from_utf8_slice(lb[0..colon]) catch {
+                std.Malformed { .. } => fail mcp.Error.invalid_request("invalid UTF-8 in HTTP header name"),
+            }
+            let val_raw = std.text.from_utf8_slice(lb[colon + 1u64..lb.len()]) catch {
+                std.Malformed { .. } => fail mcp.Error.invalid_request("invalid UTF-8 in HTTP header value"),
+            }
+            let val = val_raw.trim()
+            if lower_ascii(key) == "content-length" {
+                content_len = try {
+                    std.num.parse_u64(val)?
+                } catch {
+                    std.Overflow { .. } => fail mcp.Error.invalid_request("invalid Content-Length header"),
+                    std.Malformed { .. } => fail mcp.Error.invalid_request("invalid Content-Length header"),
+                }
+            }
+            headers.push((key.trim(), val))
+        }
+        i += 1u64
+    }
+
+    let body_start = split + 4u64
+    if raw.len() < body_start + content_len {
+        return .None
+    }
+    let body = if content_len == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(raw[body_start..body_start + content_len]) catch {
+            std.Malformed { .. } => fail mcp.Error.invalid_request("HTTP body contains invalid UTF-8"),
+        }
+    }
+    Option.Some(mcp.HttpRequest { method, path, headers, body })
+}
+
+/// Encodes an `mcp.HttpResponse` into an HTTP/1.1 wire response.
+pub fn encode_http_response(resp: mcp.HttpResponse) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason_phrase(resp.status))
+    out.push_str("\r\n")
+    if resp.content_type is .Some(ct) {
+        out.push_str("Content-Type: ")
+        out.push_str(ct)
+        out.push_str("\r\n")
+    }
+    for h in resp.headers {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    let body_bytes = std.bytes.of_str(resp.body)
+    out.push_str("Content-Length: ")
+    out.push_u64(body_bytes.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body_bytes)
+    out
+}
+
+priv fn close_best_effort(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shutdown_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Binds a TCP listener on `addr` and serves `transport` requests until `accept` fails.
+pub fn serve_tcp<H: mcp.Handler>(
+    mut transport: mcp.StreamableHttp<H>,
+    addr: std.sys.SocketAddr,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let accept_err: Option<std.sys.IoError> = loop {
+        let res: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept(listener)?)
+        } catch {
+            err => {
+                break Option.Some(err)
+            }
+        }
+        match res {
+            .Some(conn) => {
+                let _ok = try {
+                    handle_connection(mut transport, move conn)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            .None => (),
+        }
+    }
+    let _closed = close_best_effort(move listener)
+    if accept_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Serves a single accepted HTTP/1.1 connection and closes it on every exit path.
+pub fn handle_connection<H: mcp.Handler>(
+    mut transport: mcp.StreamableHttp<H>,
+    move conn: std.os.Fd,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(16_384u64)
+    let resp = loop {
+        if buf.len() > DEFAULT_MAX_REQUEST_BYTES {
+            break mcp.HttpResponse.json(413u16, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request too large\"}}")
+        }
+        let n = try {
+            std.sys.Net.recv_upto(conn, mut buf, 65_536u64)?
+        } catch {
+            err => {
+                let _closed = close_best_effort(move conn)
+                fail err
+            }
+        }
+        if n == 0u64 {
+            let _closed = close_best_effort(move conn)
+            return ()
+        }
+        let parsed = try {
+            parse_http_request(buf.view_of())?
+        } catch {
+            e => {
+                break mcp.HttpResponse.json(400u16, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"${e.message}\"}}")
+            }
+        }
+        if parsed is .Some(req) {
+            break transport.handle(req)
+        }
+    }
+    let wire = encode_http_response(resp)
+    let send_err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(conn, wire.view_of())?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    let _shut = shutdown_best_effort(conn)
+    let _closed = close_best_effort(move conn)
+    if send_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn find_crlf_crlf(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < bytes.len() {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    if status == 200u16 { return "OK" }
+    if status == 202u16 { return "Accepted" }
+    if status == 204u16 { return "No Content" }
+    if status == 400u16 { return "Bad Request" }
+    if status == 403u16 { return "Forbidden" }
+    if status == 404u16 { return "Not Found" }
+    if status == 405u16 { return "Method Not Allowed" }
+    if status == 406u16 { return "Not Acceptable" }
+    if status == 413u16 { return "Payload Too Large" }
+    if status == 500u16 { return "Internal Server Error" }
+    "OK"
+}
