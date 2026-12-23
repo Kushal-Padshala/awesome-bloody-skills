@@ -1,0 +1,7 @@
+Package {
+    name: "mcp_http"
+    version: "0.1.0"
+    caps: [.Net]
+    test_caps: [.Net]
+    deps: [Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [] }]
+}

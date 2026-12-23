@@ -1,0 +1,44 @@
+namespace mcp;
+
+test "Catalog auto-derives capabilities, validates tools, matches templates, and completes" {
+    let cat = Catalog.new()
+        .add_tool(
+            Tool.new("greet", "Greet a user").with_input_schema(
+                SchemaBuilder.object()
+                    .string_prop("name", "User name", true)
+                    .no_additional_properties()
+                    .build(),
+            ),
+        )
+        .add_resource(
+            Resource.new("mem://about", "about"),
+            ResourceContent.text("mem://about", "Blood MCP SDK", .Some("text/plain")),
+        )
+        .add_resource_template(ResourceTemplate.new("mem://users/{id}", "user"))
+        .add_prompt(Prompt.new("review", "Review code"))
+        .add_completions("review:lang", ["blood", "blaze", "rust"])
+        .with_tasks(true)
+
+    let caps = cat.derive_capabilities()
+    assert caps.logging
+    assert caps.completions
+    assert caps.tools is .Some(_)
+    assert caps.resources is .Some(_)
+    assert caps.prompts is .Some(_)
+    assert caps.tasks is .Some(_)
+
+    let _ = cat.validate_tool_call(CallToolParams { name: "greet", arguments_json: "{\"name\":\"Ada\"}" })?
+    let bad = try {
+        let _ = cat.validate_tool_call(CallToolParams { name: "greet", arguments_json: "{}" })?
+        false
+    } catch { Error { .. } => true }
+    assert bad
+
+    assert cat.read_static_resource("mem://about") is .Some(_)
+    assert cat.read_static_resource("mem://nope") is .None
+
+    let m = cat.match_template("mem://users/99")
+    assert m is .Some(_)
+    let comp = cat.complete("review:lang", "bl")
+    assert comp.values.len() == 2
+}

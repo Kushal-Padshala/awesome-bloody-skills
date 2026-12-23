@@ -1,0 +1,25 @@
+namespace mcp_http;
+
+test "parse_http_request handles headers, query stripping, partial bodies, and response encode" {
+    let partial = "POST /mcp?v=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhello"
+    assert parse_http_request(std.bytes.of_str(partial))? is .None
+
+    let full = "POST /mcp?v=1 HTTP/1.1\r\nHost: localhost\r\nMcp-Method: ping\r\nContent-Length: 5\r\n\r\nhello"
+    let req_opt = parse_http_request(std.bytes.of_str(full))?
+    assert req_opt is .Some(_)
+    let req = match req_opt {
+        .Some(r) => r,
+        .None => mcp.HttpRequest { method: "", path: "" },
+    }
+    assert req.method == "POST"
+    assert req.path == "/mcp"
+    assert req.body == "hello"
+    assert req.header("mcp-method") == .Some("ping")
+
+    let wire = encode_http_response(mcp.HttpResponse.json(200u16, "{\"ok\":true}"))
+    let text = wire.to_str()?
+    assert text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert text.contains("Content-Type: application/json\r\n")
+    assert text.contains("Content-Length: 11\r\n")
+    assert text.ends_with("\r\n\r\n{\"ok\":true}")
+}
