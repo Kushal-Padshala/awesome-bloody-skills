@@ -1,0 +1,509 @@
+/// RFC 6570 URI Template subset (Level 1–3) for MCP `resources/templates/list` and matching.
+///
+/// Supports literal segments plus `{var}`, `{+var}`, `{/var}`, `{.var}`, `{#var}`,
+/// `{;var}`, `{?var}`, and `{&var}` expressions (including comma-separated variable lists
+/// and basic extraction of matched variable values).
+namespace mcp;
+
+@derive(Copy, std.Eq, std.Show)
+priv enum TemplateOp {
+    Simple,
+    Reserved,
+    Fragment,
+    Dot,
+    Path,
+    Param,
+    Query,
+    QueryCont,
+}
+
+@derive(std.Eq, std.Show)
+priv struct TemplatePart {
+    priv is_expr: bool,
+    priv op: TemplateOp,
+    priv text: str,
+    priv vars: Vec<str>,
+}
+
+/// Parsed URI template supporting both expansion and URI matching.
+@derive(std.Eq, std.Show)
+pub struct UriTemplate {
+    pub raw: str,
+    priv parts: Vec<TemplatePart>,
+}
+
+/// Parses an RFC 6570 URI template string. Fails with `Error` on malformed braces.
+pub fn UriTemplate.parse(template: str) -> UriTemplate fails { Error } {
+    let bytes = std.bytes.of_str(template)
+    let parts: Vec<TemplatePart> = []
+    let i: u64 = 0
+    let lit_start: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 123u8 { // '{'
+            if i > lit_start {
+                let lit = std.text.from_utf8_slice(bytes[lit_start..i]) catch {
+                    std.Malformed { .. } => fail Error.invalid_params("invalid UTF-8 in URI template"),
+                }
+                parts.push(TemplatePart { is_expr: false, op: .Simple, text: lit, vars: [] })
+            }
+            let close = find_byte(bytes, i + 1, 125u8) // '}'
+            if close is .None {
+                fail Error.invalid_params("unclosed '{' in URI template: $template")
+            }
+            let end = match close {
+                .Some(pos) => pos,
+                .None => i,
+            }
+            if end == i + 1 {
+                fail Error.invalid_params("empty '{}' expression in URI template: $template")
+            }
+            let expr = std.text.from_utf8_slice(bytes[i + 1..end]) catch {
+                std.Malformed { .. } => fail Error.invalid_params("invalid UTF-8 in URI template"),
+            }
+            let part = parse_expr(expr)?
+            parts.push(part)
+            i = end + 1
+            lit_start = i
+        } else if b == 125u8 { // '}'
+            fail Error.invalid_params("unexpected '}' in URI template: $template")
+        } else {
+            i += 1
+        }
+    }
+    if lit_start < bytes.len() {
+        let lit = std.text.from_utf8_slice(bytes[lit_start..bytes.len()]) catch {
+            std.Malformed { .. } => fail Error.invalid_params("invalid UTF-8 in URI template"),
+        }
+        parts.push(TemplatePart { is_expr: false, op: .Simple, text: lit, vars: [] })
+    }
+    UriTemplate { raw: template.clone(), parts }
+}
+
+priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_expr(expr: str) -> TemplatePart fails { Error } {
+    let bytes = std.bytes.of_str(expr)
+    let op = TemplateOp.Simple
+    let start: u64 = 0
+    let first = bytes[0]
+    if first == 43u8 { op = .Reserved; start = 1 }       // '+'
+    else if first == 35u8 { op = .Fragment; start = 1 }  // '#'
+    else if first == 46u8 { op = .Dot; start = 1 }       // '.'
+    else if first == 47u8 { op = .Path; start = 1 }      // '/'
+    else if first == 59u8 { op = .Param; start = 1 }     // ';'
+    else if first == 63u8 { op = .Query; start = 1 }     // '?'
+    else if first == 38u8 { op = .QueryCont; start = 1 } // '&'
+
+    let body = std.text.from_utf8_slice(bytes[start..bytes.len()]) catch {
+        std.Malformed { .. } => fail Error.invalid_params("invalid UTF-8 in template expression"),
+    }
+    let vars: Vec<str> = []
+    for raw_var in body.split(",") {
+        let v = raw_var.trim()
+        if v.is_empty() {
+            fail Error.invalid_params("empty variable in URI template expression")
+        }
+        // Strip trailing explode marker '*' for matching/name lookup
+        let vb = std.bytes.of_str(v)
+        let name = if vb[vb.len() - 1] == 42u8 {
+            std.text.from_utf8_slice(vb[0..vb.len() - 1]) catch {
+                std.Malformed { .. } => v.clone(),
+            }
+        } else {
+            v.clone()
+        }
+        if name.is_empty() {
+            fail Error.invalid_params("empty variable name in URI template")
+        }
+        vars.push(name)
+    }
+    TemplatePart { is_expr: true, op, text: "", vars }
+}
+
+/// Expands the template using the supplied `(name, value)` bindings.
+pub fn UriTemplate.expand(t: UriTemplate, params: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in t.parts {
+        if !p.is_expr {
+            out.push_str(p.text)
+        } else {
+            let prefix = op_prefix(p.op)
+            let sep = op_sep(p.op)
+            let named = op_named(p.op)
+            let raw_ok = (p.op is .Reserved) || (p.op is .Fragment)
+            let wrote_any = false
+            for v in p.vars {
+                if lookup_param(params, v) is .Some(val) {
+                    if !wrote_any {
+                        out.push_str(prefix)
+                    } else {
+                        out.push_str(sep)
+                    }
+                    if named {
+                        out.push_str(v)
+                        if !val.is_empty() || (p.op is .Query) || (p.op is .QueryCont) {
+                            out.push_byte(61u8) // '='
+                        }
+                    }
+                    if raw_ok {
+                        encode_reserved(val, mut out)
+                    } else {
+                        encode_unreserved(val, mut out)
+                    }
+                    wrote_any = true
+                }
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => t.raw.clone() }
+}
+
+/// Matches a concrete `uri` against this template and returns captured `(name, value)` pairs.
+/// Returns `.None` when `uri` does not match the template.
+pub fn UriTemplate.match_uri(t: UriTemplate, uri: str) -> Option<Vec<(str, str)>> {
+    let ub = std.bytes.of_str(uri)
+    let captures: Vec<(str, str)> = []
+    if match_parts(t.parts, 0, ub, 0, mut captures) {
+        .Some(captures)
+    } else {
+        .None
+    }
+}
+
+priv fn match_parts(
+    parts: [TemplatePart],
+    pi: u64,
+    uri: [u8],
+    ui: u64,
+    mut captures: Vec<(str, str)>,
+) -> bool {
+    if pi == parts.len() {
+        return ui == uri.len()
+    }
+    let part = parts[pi]
+    if !part.is_expr {
+        let lb = std.bytes.of_str(part.text)
+        if ui + lb.len() > uri.len() {
+            return false
+        }
+        let k: u64 = 0
+        while k < lb.len() {
+            if uri[ui + k] != lb[k] {
+                return false
+            }
+            k += 1
+        }
+        return match_parts(parts, pi + 1, uri, ui + lb.len(), mut captures)
+    }
+
+    // Handle prefix-based operators
+    let prefix = op_prefix(part.op)
+    let pos = ui
+    if !prefix.is_empty() {
+        let pb = std.bytes.of_str(prefix)
+        if pos + pb.len() <= uri.len() {
+            let ok = true
+            let k: u64 = 0
+            while k < pb.len() {
+                if uri[pos + k] != pb[k] {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok {
+                pos += pb.len()
+            } else {
+                // Optional expression: skip entirely if prefix missing
+                return match_parts(parts, pi + 1, uri, ui, mut captures)
+            }
+        } else {
+            return match_parts(parts, pi + 1, uri, ui, mut captures)
+        }
+    }
+
+    // Query/param key=value list handling
+    if op_named(part.op) {
+        let sep_b = if part.op is .Param { 59u8 } else { 38u8 } // ';' or '&'
+        let end = find_expr_end(parts, pi, uri, pos)
+        let segment = uri[pos..end]
+        let saved = captures.len()
+        if parse_named_segment(segment, sep_b, part.vars, mut captures) {
+            if match_parts(parts, pi + 1, uri, end, mut captures) {
+                return true
+            }
+        }
+        truncate_pairs(mut captures, saved)
+        return false
+    }
+
+    // Single variable or path/dot/reserved sequence
+    if part.vars.len() == 1 {
+        let allow_slash = (part.op is .Reserved) || (part.op is .Fragment)
+        let name = part.vars[0]
+        // Try matching shortest to longest (or longest to shortest for greedy reserved)
+        let max_end = pos
+        while max_end < uri.len() {
+            let b = uri[max_end]
+            if !allow_slash && b == 47u8 { // '/'
+                break
+            }
+            if !(part.op is .Fragment) && b == 35u8 { // '#'
+                break
+            }
+            if !(part.op is .Reserved) && !(part.op is .Fragment) && b == 63u8 { // '?'
+                break
+            }
+            max_end += 1
+        }
+        let end = max_end
+        loop {
+            if end < pos {
+                return false
+            }
+            let raw_val = std.text.from_utf8_slice(uri[pos..end]) catch {
+                std.Malformed { .. } => {
+                    if end == pos { return false }
+                    end -= 1
+                    continue
+                }
+            }
+            let decoded = percent_decode(raw_val)
+            let saved = captures.len()
+            captures.push((name.clone(), decoded))
+            if match_parts(parts, pi + 1, uri, end, mut captures) {
+                return true
+            }
+            truncate_pairs(mut captures, saved)
+            if end == pos {
+                return false
+            }
+            end -= 1
+        }
+    }
+
+    // Multiple unnamed variables separated by operator separator
+    let sep = op_sep(part.op)
+    let end = find_expr_end(parts, pi, uri, pos)
+    let seg_str = std.text.from_utf8_slice(uri[pos..end]) catch {
+        std.Malformed { .. } => return false,
+    }
+    let vals = seg_str.split(sep)
+    if vals.len() != part.vars.len() {
+        return false
+    }
+    let saved = captures.len()
+    let vi: u64 = 0
+    while vi < part.vars.len() {
+        captures.push((part.vars[vi].clone(), percent_decode(vals[vi])))
+        vi += 1
+    }
+    if match_parts(parts, pi + 1, uri, end, mut captures) {
+        return true
+    }
+    truncate_pairs(mut captures, saved)
+    false
+}
+
+priv fn find_expr_end(parts: [TemplatePart], pi: u64, uri: [u8], pos: u64) -> u64 {
+    if pi + 1 >= parts.len() {
+        return uri.len()
+    }
+    let next = parts[pi + 1]
+    if !next.is_expr && !next.text.is_empty() {
+        let nb = std.bytes.of_str(next.text)
+        let k = pos
+        while k + nb.len() <= uri.len() {
+            let ok = true
+            let j: u64 = 0
+            while j < nb.len() {
+                if uri[k + j] != nb[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return k
+            }
+            k += 1
+        }
+    } else if next.is_expr {
+        let np = op_prefix(next.op)
+        if !np.is_empty() {
+            let target = std.bytes.of_str(np)[0]
+            if find_byte(uri, pos, target) is .Some(found) {
+                return found
+            }
+        }
+    }
+    uri.len()
+}
+
+priv fn parse_named_segment(
+    seg: [u8],
+    sep: u8,
+    allowed: [str],
+    mut captures: Vec<(str, str)>,
+) -> bool {
+    if seg.is_empty() {
+        return true
+    }
+    let s = std.text.from_utf8_slice(seg) catch {
+        std.Malformed { .. } => return false,
+    }
+    let sep_s = if sep == 59u8 { ";" } else { "&" }
+    for item in s.split(sep_s) {
+        let eq_pos = item.find("=") catch { NotFound => item.len() }
+        let ib = std.bytes.of_str(item)
+        let key = std.text.from_utf8_slice(ib[0..eq_pos]) catch {
+            std.Malformed { .. } => return false,
+        }
+        let val = if eq_pos < ib.len() {
+            std.text.from_utf8_slice(ib[eq_pos + 1..ib.len()]) catch {
+                std.Malformed { .. } => return false,
+            }
+        } else {
+            ""
+        }
+        let known = for av in allowed {
+            if av == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if !known {
+            return false
+        }
+        captures.push((key, percent_decode(val)))
+    }
+    true
+}
+
+priv fn truncate_pairs(mut v: Vec<(str, str)>, target_len: u64) {
+    while v.len() > target_len {
+        let _ = try { v.pop()? } catch { NotFound => break }
+    }
+}
+
+priv fn lookup_param(params: [(str, str)], key: str) -> Option<str> {
+    for p in params {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn op_prefix(op: TemplateOp) -> str {
+    match op {
+        .Simple | .Reserved => "",
+        .Fragment => "#",
+        .Dot => ".",
+        .Path => "/",
+        .Param => ";",
+        .Query => "?",
+        .QueryCont => "&",
+    }
+}
+
+priv fn op_sep(op: TemplateOp) -> str {
+    match op {
+        .Simple | .Reserved | .Fragment => ",",
+        .Dot => ".",
+        .Path => "/",
+        .Param => ";",
+        .Query | .QueryCont => "&",
+    }
+}
+
+priv fn op_named(op: TemplateOp) -> bool {
+    match op {
+        .Param | .Query | .QueryCont => true,
+        _ => false,
+    }
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)       // A-Z
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || (b >= 48u8 && b <= 57u8)  // 0-9
+        || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 // - . _ ~
+}
+
+priv fn is_reserved_or_unreserved(b: u8) -> bool {
+    is_unreserved(b)
+        || b == 58u8 || b == 47u8 || b == 63u8 || b == 35u8 // : / ? #
+        || b == 91u8 || b == 93u8 || b == 64u8              // [ ] @
+        || b == 33u8 || b == 36u8 || b == 38u8 || b == 39u8 // ! $ & '
+        || b == 40u8 || b == 41u8 || b == 42u8 || b == 43u8 // ( ) * +
+        || b == 44u8 || b == 59u8 || b == 61u8              // , ; =
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn from_hex(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn encode_unreserved(s: str, mut out: std.bytes.Bytes) {
+    for b in std.bytes.of_str(s) {
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 15u8))
+        }
+    }
+}
+
+priv fn encode_reserved(s: str, mut out: std.bytes.Bytes) {
+    for b in std.bytes.of_str(s) {
+        if is_reserved_or_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 15u8))
+        }
+    }
+}
+
+/// Decodes `%XX` escape sequences in a URI component string.
+pub fn percent_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 37u8 && i + 2 < bytes.len() {
+            if from_hex(bytes[i + 1]) is .Some(hi) {
+                if from_hex(bytes[i + 2]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
