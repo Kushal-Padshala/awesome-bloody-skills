@@ -1,0 +1,355 @@
+namespace mcp;
+
+priv struct TestHandler {
+    priv initialized_count: u64 = 0u64,
+    priv last_task_update: str = "",
+}
+
+impl Handler for TestHandler {
+    fn list_tools(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Tool> fails { Error } {
+        let tools = [
+            Tool.new("echo", "Echo input text")
+                .with_input_schema(
+                    SchemaBuilder.object()
+                        .string_prop("text", "Text to echo", true)
+                        .no_additional_properties()
+                        .build(),
+                ),
+            Tool.new("needs_input", "Triggers MRTR input_required"),
+            Tool.new("async_job", "Creates an async task"),
+        ]
+        let b = paginate_bounds(tools.len(), cursor, st.config.page_size)?
+        let slice: Vec<Tool> = []
+        let i = b.0
+        while i < b.1 {
+            slice.push(tools[i].clone())
+            i += 1u64
+        }
+        Page { items: slice, next_cursor: b.2 }
+    }
+
+    fn call_tool(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: CallToolParams,
+    ) -> CallOutcome fails { Error } {
+        if params.name == "echo" {
+            let schema = SchemaBuilder.object()
+                .string_prop("text", "Text to echo", true)
+                .no_additional_properties()
+                .build()
+            validate_json_schema(schema, params.arguments_json)?
+            let doc = std.json.Doc.parse(params.arguments_json) catch {
+                std.json.Bad { .. } => fail Error.invalid_params("bad JSON"),
+            }
+            let text = match doc.root().get("text") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            st.queue_log(ctx.effective_log_level, .Info, .Some("echo"), "\"echo called\"")
+            if ctx.progress_token is .Some(pt) {
+                st.queue_progress(ProgressParams {
+                    progress_token: pt.clone(),
+                    progress: 1.0,
+                    total: .Some(1.0),
+                    message: .Some("done"),
+                })
+            }
+            return CallOutcome.text(text)
+        }
+        if params.name == "needs_input" {
+            if params.mrtr is .Some(cont) {
+                return CallOutcome.text("resumed:${cont.request_state}")
+            }
+            return CallOutcome.InputRequired {
+                input: InputRequiredResult {
+                    request_state: "tok-99",
+                    input_requests: [
+                        InputRequest {
+                            id: "confirm-1",
+                            method: METHOD_ELICITATION_CREATE,
+                            params_json: "{\"message\":\"Proceed?\",\"mode\":\"form\",\"requestedSchema\":{\"type\":\"object\"}}",
+                        },
+                    ],
+                },
+            }
+        }
+        if params.name == "async_job" {
+            let task = st.tasks.create("2026-12-22T00:00:00Z", .Some(30_000u64), .Some(200u64), .Some("queued"))
+            st.queue_task_status(task)
+            return CallOutcome.TaskCreated { task: CreateTaskResult { task } }
+        }
+        fail Error.invalid_params("unknown tool: ${params.name}")
+    }
+
+    fn list_resources(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Resource> fails { Error } {
+        Page { items: [Resource.new("mem://greeting", "greeting")], next_cursor: .None }
+    }
+
+    fn list_resource_templates(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<ResourceTemplate> fails { Error } {
+        Page {
+            items: [ResourceTemplate.new("mem://items/{id}", "item")],
+            next_cursor: .None,
+        }
+    }
+
+    fn read_resource(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        uri: str,
+    ) -> ReadResourceResult fails { Error } {
+        if uri == "mem://greeting" {
+            return ReadResourceResult.single(ResourceContent.text(uri.clone(), "hello", .Some("text/plain")))
+        }
+        let tpl = UriTemplate.parse("mem://items/{id}")?
+        if tpl.match_uri(uri) is .Some(pairs) {
+            let id = pairs[0].1
+            return ReadResourceResult.single(ResourceContent.text(uri.clone(), "item:$id", .Some("text/plain")))
+        }
+        fail Error.resource_not_found(uri)
+    }
+
+    fn list_prompts(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Prompt> fails { Error } {
+        Page {
+            items: [
+                Prompt {
+                    name: "greet",
+                    description: .Some("Greet someone"),
+                    arguments: [PromptArgument.new("name", "Person name", true)],
+                },
+            ],
+            next_cursor: .None,
+        }
+    }
+
+    fn get_prompt(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: GetPromptParams,
+    ) -> GetPromptResult fails { Error } {
+        if params.name == "greet" {
+            let who = for p in params.arguments {
+                if p.0 == "name" { break p.1 }
+            } else { "world" }
+            return GetPromptResult {
+                description: .Some("Greeting"),
+                messages: [PromptMessage.user_text("Hello, $who!")],
+            }
+        }
+        fail Error.invalid_params("unknown prompt: ${params.name}")
+    }
+
+    fn complete(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: CompleteParams,
+    ) -> CompletionResult fails { Error } {
+        let out: Vec<str> = []
+        for cand in ["blood", "blaze", "alpha"] {
+            if cand.starts_with(params.argument.value) {
+                out.push(cand.clone())
+            }
+        }
+        CompletionResult.of(move out)
+    }
+
+    fn on_task_update(
+        mut h: TestHandler,
+        mut st: ServerState,
+        ctx: RequestContext,
+        task_id: str,
+        params_json: str,
+    ) -> Task fails { Error } {
+        h.last_task_update = params_json.clone()
+        st.tasks.update(task_id, .Completed, "2026-12-22T00:00:05Z", .Some("done"), .Some("{\"ok\":true}"), .None)?
+    }
+
+    fn on_initialized(mut h: TestHandler, mut st: ServerState) {
+        h.initialized_count += 1u64
+    }
+}
+
+priv fn make_full_server() -> Server<TestHandler> {
+    let caps = ServerCapabilities {
+        logging: true,
+        completions: true,
+        tools: .Some(ListChangedCap { list_changed: true }),
+        resources: .Some(ResourcesCap { subscribe: true, list_changed: true }),
+        prompts: .Some(ListChangedCap { list_changed: true }),
+        tasks: .Some(TasksCap {
+            list: true,
+            cancel: true,
+            tools_call: true,
+        }),
+    }
+    let cfg = ServerConfig.new(Implementation.new("blood-test", "0.1.0"), caps)
+        .with_instructions("Test MCP server")
+    Server.new(cfg, TestHandler {})
+}
+
+test "schema validator enforces required, types, ranges, enums, and additionalProperties" {
+    let schema = SchemaBuilder.object()
+        .string_prop("name", "Name", true)
+        .integer_prop("count", "Count", false)
+        .enum_prop("mode", "Mode", ["fast", "safe"], false)
+        .no_additional_properties()
+        .build()
+
+    validate_json_schema(schema, "{\"name\":\"ok\",\"count\":3,\"mode\":\"fast\"}")?
+
+    let missing = try { validate_json_schema(schema, "{}")?; false } catch { Error { .. } => true }
+    assert missing
+
+    let extra = try { validate_json_schema(schema, "{\"name\":\"ok\",\"extra\":1}")?; false } catch { Error { .. } => true }
+    assert extra
+
+    let bad_enum = try { validate_json_schema(schema, "{\"name\":\"ok\",\"mode\":\"slow\"}")?; false } catch { Error { .. } => true }
+    assert bad_enum
+
+    let bad_int = try { validate_json_schema(schema, "{\"name\":\"ok\",\"count\":1.5}")?; false } catch { Error { .. } => true }
+    assert bad_int
+}
+
+test "pagination cursor round-trip and bounds" {
+    let b1 = paginate_bounds(5u64, .None, 2u64)?
+    assert b1.0 == 0u64 && b1.1 == 2u64 && b1.2 is .Some(_)
+
+    let b2 = paginate_bounds(5u64, b1.2, 2u64)?
+    assert b2.0 == 2u64 && b2.1 == 4u64 && b2.2 is .Some(_)
+
+    let b3 = paginate_bounds(5u64, b2.2, 2u64)?
+    assert b3.0 == 4u64 && b3.1 == 5u64 && b3.2 is .None
+
+    let bad = try { let _ = decode_offset_cursor(.Some("garbage"))?; false } catch { Error { .. } => true }
+    assert bad
+}
+
+test "server/discover, initialize, ping, and version mismatch rejection" {
+    let srv = make_full_server()
+
+    let disc = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}")
+    let dd = std.json.Doc.parse(disc.response_json ?? "{}")?
+    assert dd.root().get("result") is .Some(r) && r.get("supportedVersions") is .Some(sv) && sv.len() == 5
+
+    let bad_ver = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\"}}}")
+    let bvd = std.json.Doc.parse(bad_ver.response_json ?? "{}")?
+    assert bvd.root().get("error") is .Some(e) && e.get("code") is .Some(c) && c.as_i64() == .Some(-32003i64)
+
+    let init = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"cli\",\"version\":\"0.1\"}}}")
+    let idoc = std.json.Doc.parse(init.response_json ?? "{}")?
+    assert idoc.root().get("result") is .Some(r) && r.get("protocolVersion") is .Some(v) && v.as_str() == .Some("2025-11-25")
+
+    let note = srv.handle_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert note.response_json is .None
+    assert srv.handler.initialized_count == 1u64
+
+    let ping = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}")
+    assert ping.response_json is .Some(_)
+}
+
+test "tools/call emits logs and progress and supports MRTR input_required" {
+    let srv = make_full_server()
+
+    let out = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"},\"_meta\":{\"progressToken\":\"p1\"}}}")
+    assert out.outbound_messages.len() == 2 // log + progress
+    let doc = std.json.Doc.parse(out.response_json ?? "{}")?
+    assert doc.root().get("result") is .Some(r) && r.get("content") is .Some(cs) && cs.len() == 1
+
+    // Per-request log level override suppresses Info logs
+    let quiet = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"},\"_meta\":{\"io.modelcontextprotocol/logLevel\":\"error\"}}}")
+    assert quiet.outbound_messages.is_empty()
+
+    // MRTR round-trip
+    let mrtr1 = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"needs_input\"}}")
+    let md1 = std.json.Doc.parse(mrtr1.response_json ?? "{}")?
+    assert md1.root().get("result") is .Some(r) && r.get("type") is .Some(ty) && ty.as_str() == .Some("input_required")
+
+    let mrtr2 = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"needs_input\",\"requestState\":\"tok-99\",\"inputResponses\":[{\"id\":\"confirm-1\",\"result\":{\"action\":\"accept\"}}]}}")
+    let md2 = std.json.Doc.parse(mrtr2.response_json ?? "{}")?
+    assert md2.root().get("result") is .Some(r) && r.get("content") is .Some(cs) && cs.at(0) is .Some(c0) && c0.get("text") is .Some(tv) && tv.as_str() == .Some("resumed:tok-99")
+}
+
+test "resources, templates, subscriptions, prompts, completions, and tasks" {
+    let srv = make_full_server()
+
+    // Resource read + template match + 404
+    let r1 = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"mem://items/42\"}}")
+    let d1 = std.json.Doc.parse(r1.response_json ?? "{}")?
+    assert d1.root().get("result") is .Some(r) && r.get("contents") is .Some(cs) && cs.at(0) is .Some(c0) && c0.get("text") is .Some(tx) && tx.as_str() == .Some("item:42")
+
+    let r404 = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"mem://missing\"}}")
+    let d404 = std.json.Doc.parse(r404.response_json ?? "{}")?
+    assert d404.root().get("error") is .Some(e) && e.get("code") is .Some(c) && c.as_i64() == .Some(-32002i64)
+
+    // Subscribe + resource updated notification
+    let _ = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"mem://greeting\"}}")
+    srv.state.queue_resource_updated("mem://greeting")
+    srv.state.queue_resource_updated("mem://other")
+    let updates = srv.state.drain_outbox()
+    assert updates.len() == 1
+
+    // Stateless `subscriptions/listen`
+    let listen = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"subscriptions/listen\",\"params\":{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"mem://a\"]}}")
+    assert listen.open_subscription_stream
+    assert srv.state.subscriptions.tools_list_changed
+    assert srv.state.subscriptions.is_subscribed_uri("mem://a")
+
+    // Prompts & completions
+    let gp = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Ada\"}}}")
+    assert gp.response_json is .Some(_)
+
+    let cp = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"completion/complete\",\"params\":{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"greet\"},\"argument\":{\"name\":\"lang\",\"value\":\"bl\"}}}")
+    let cpd = std.json.Doc.parse(cp.response_json ?? "{}")?
+    assert cpd.root().get("result") is .Some(r) && r.get("completion") is .Some(cm) && cm.get("total") is .Some(tot) && tot.as_u64() == .Some(2u64)
+
+    // Tasks lifecycle: create -> list -> get -> update -> result
+    let tc = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"async_job\"}}")
+    assert tc.outbound_messages.len() == 1
+    let tl = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tasks/list\"}")
+    let tld = std.json.Doc.parse(tl.response_json ?? "{}")?
+    assert tld.root().get("result") is .Some(r) && r.get("tasks") is .Some(ts) && ts.len() == 1
+    let _ = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tasks/update\",\"params\":{\"taskId\":\"task-1\",\"input\":\"go\"}}")
+    let tr = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tasks/result\",\"params\":{\"taskId\":\"task-1\"}}")
+    let trd = std.json.Doc.parse(tr.response_json ?? "{}")?
+    assert trd.root().get("result") is .Some(r) && r.get("ok") is .Some(ok) && ok.as_bool() == .Some(true)
+}
+
+test "capability gating returns -32601 when disabled" {
+    let cfg = ServerConfig.new(Implementation.new("minimal", "0.1.0"), ServerCapabilities.default())
+    let srv = Server.new(cfg, TestHandler {})
+    let out = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+    let doc = std.json.Doc.parse(out.response_json ?? "{}")?
+    assert doc.root().get("error") is .Some(e) && e.get("code") is .Some(c) && c.as_i64() == .Some(-32601i64)
+}
+
+test "batch payload processes requests and skips notifications" {
+    let srv = make_full_server()
+    let batch = srv.handle_text("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]")
+    let doc = std.json.Doc.parse(batch.response_json ?? "[]")?
+    assert doc.root().is_array()
+    assert doc.root().len() == 2
+}

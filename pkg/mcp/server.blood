@@ -1,0 +1,624 @@
+/// Sans-I/O MCP Server dispatch engine implementing both `2026-07-28` (stateless + MRTR +
+/// tasks extension + `subscriptions/listen`) and `2024-11-05`..`2025-11-25` (stateful
+/// handshake, `ping`, `logging/setLevel`, `resources/subscribe`, tasks, completions).
+namespace mcp;
+
+/// Result union returned by `Handler.call_tool`.
+///
+/// Covers standard results, `2026-07-28` Multi Round-Trip `input_required`, and async tasks.
+@derive(std.Eq, std.Show)
+pub enum CallOutcome {
+    Result { result: CallToolResult },
+    InputRequired { input: InputRequiredResult },
+    TaskCreated { task: CreateTaskResult },
+}
+
+pub fn CallOutcome.text(move text: str) -> CallOutcome {
+    CallOutcome.Result { result: CallToolResult.text(move text) }
+}
+
+pub fn CallOutcome.error_text(move text: str) -> CallOutcome {
+    CallOutcome.Result { result: CallToolResult.error_text(move text) }
+}
+
+/// Per-request context passed to `Handler` methods.
+@derive(std.Eq, std.Show)
+pub struct RequestContext {
+    pub request_id: jsonrpc.Id,
+    pub meta: RequestMeta,
+    pub protocol_version: str,
+    pub client_capabilities: ClientCapabilities,
+    pub effective_log_level: LogLevel,
+    pub progress_token: Option<ProgressToken>,
+}
+
+/// Output produced by dispatching one incoming JSON-RPC payload (single or batch).
+@derive(std.Eq, std.Show)
+pub struct DispatchOutput {
+    /// Serialized JSON-RPC response payload (`.None` for notification-only inputs).
+    pub response_json: Option<str> = .None,
+    /// Queued outbound notifications / server→client requests drained during dispatch.
+    pub outbound_messages: Vec<str> = [],
+    /// `true` when the request was `subscriptions/listen` (`2026-07-28` streaming endpoint).
+    pub open_subscription_stream: bool = false,
+}
+
+/// Pluggable MCP server handler trait.
+///
+/// Implement the methods corresponding to the capabilities advertised in `ServerConfig`.
+/// Unimplemented capability methods fail cleanly with `Error.method_not_found`.
+pub trait Handler {
+    fn list_tools(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Tool> fails { Error } {
+        fail Error.method_not_found(METHOD_TOOLS_LIST)
+    }
+
+    fn call_tool(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: CallToolParams,
+    ) -> CallOutcome fails { Error } {
+        fail Error.method_not_found(METHOD_TOOLS_CALL)
+    }
+
+    fn list_resources(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Resource> fails { Error } {
+        fail Error.method_not_found(METHOD_RESOURCES_LIST)
+    }
+
+    fn list_resource_templates(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<ResourceTemplate> fails { Error } {
+        fail Error.method_not_found(METHOD_RESOURCES_TEMPLATES_LIST)
+    }
+
+    fn read_resource(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        uri: str,
+    ) -> ReadResourceResult fails { Error } {
+        fail Error.method_not_found(METHOD_RESOURCES_READ)
+    }
+
+    fn list_prompts(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        cursor: Option<str>,
+    ) -> Page<Prompt> fails { Error } {
+        fail Error.method_not_found(METHOD_PROMPTS_LIST)
+    }
+
+    fn get_prompt(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: GetPromptParams,
+    ) -> GetPromptResult fails { Error } {
+        fail Error.method_not_found(METHOD_PROMPTS_GET)
+    }
+
+    fn complete(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        params: CompleteParams,
+    ) -> CompletionResult fails { Error } {
+        fail Error.method_not_found(METHOD_COMPLETION_COMPLETE)
+    }
+
+    fn on_task_update(
+        mut h: Self,
+        mut st: ServerState,
+        ctx: RequestContext,
+        task_id: str,
+        params_json: str,
+    ) -> Task fails { Error } {
+        fail Error.method_not_found(METHOD_TASKS_UPDATE)
+    }
+
+    fn on_initialized(mut h: Self, mut st: ServerState) {}
+
+    fn on_roots_list_changed(mut h: Self, mut st: ServerState) {}
+
+    fn on_client_progress(mut h: Self, mut st: ServerState, params_json: Option<str>) {}
+
+    fn on_client_response(mut h: Self, mut st: ServerState, response_json: str) {}
+}
+
+/// Sans-I/O MCP server combining `ServerState` and a pluggable `Handler`.
+pub struct Server<H: Handler> {
+    pub state: ServerState,
+    pub handler: H,
+}
+
+pub fn Server.new<H: Handler>(move config: ServerConfig, move handler: H) -> Server<H> {
+    Server {
+        state: ServerState.new(move config),
+        handler,
+    }
+}
+
+/// Dispatches a raw UTF-8 JSON-RPC 2.0 payload (single request, notification, or batch).
+pub fn Server.handle_bytes<H: Handler>(mut srv: Server<H>, payload: [u8]) -> DispatchOutput {
+    let incoming = try {
+        jsonrpc.parse_incoming_bytes_with(payload, jsonrpc.Options.default())?
+    } catch {
+        jsonrpc.Error { code, message, data, .. } => {
+            let rpc_err = match data {
+                .Some(d) => try {
+                    jsonrpc.RpcError.with_data_raw(code, message.clone(), d)?
+                } catch {
+                    jsonrpc.Error { .. } => jsonrpc.RpcError.new(code, message.clone()),
+                },
+                .None => jsonrpc.RpcError.new(code, message),
+            }
+            let out = std.bytes.Bytes.new()
+            jsonrpc.encode_error_into(jsonrpc.Id.null(), rpc_err, mut out)
+            let resp: Option<str> = try {
+                Option.Some(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            return DispatchOutput {
+                response_json: resp,
+                outbound_messages: srv.state.drain_outbox(),
+            }
+        }
+    }
+
+    match incoming {
+        .Single { item } => {
+            let res = dispatch_item(mut srv, item)
+            DispatchOutput {
+                response_json: res.0,
+                outbound_messages: srv.state.drain_outbox(),
+                open_subscription_stream: res.1,
+            }
+        }
+        .Batch { items } => {
+            let responses: Vec<str> = []
+            let open_stream = false
+            for item in items {
+                let res = dispatch_item(mut srv, item)
+                if res.0 is .Some(rj) {
+                    responses.push(rj)
+                }
+                if res.1 {
+                    open_stream = true
+                }
+            }
+            let batch_json: Option<str> = if responses.is_empty() {
+                Option.None
+            } else {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(91u8) // '['
+                let i: u64 = 0u64
+                while i < responses.len() {
+                    if i > 0u64 {
+                        out.push_byte(44u8) // ','
+                    }
+                    out.push_str(responses[i])
+                    i += 1u64
+                }
+                out.push_byte(93u8) // ']'
+                let s: Option<str> = try {
+                    Option.Some(out.to_str()?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                s
+            }
+            DispatchOutput {
+                response_json: batch_json,
+                outbound_messages: srv.state.drain_outbox(),
+                open_subscription_stream: open_stream,
+            }
+        }
+    }
+}
+
+/// Convenience helper dispatching a `str` JSON-RPC 2.0 payload.
+pub fn Server.handle_text<H: Handler>(mut srv: Server<H>, payload: str) -> DispatchOutput {
+    srv.handle_bytes(std.bytes.of_str(payload))
+}
+
+priv fn dispatch_item<H: Handler>(
+    mut srv: Server<H>,
+    item: jsonrpc.IncomingItem,
+) -> (Option<str>, bool) {
+    match item {
+        .Invalid { id, error } => (Option.Some(encode_rpc_err(id, error)), false),
+        .Notification { notification } => {
+            handle_notification(mut srv, notification)
+            (Option.None, false)
+        }
+        .Request { request } => {
+            let id = request.id.clone()
+            let is_sub_listen = request.method == METHOD_SUBSCRIPTIONS_LISTEN
+            let result_json = try {
+                handle_request(mut srv, request)?
+            } catch {
+                e => {
+                    srv.state.clear_cancelled(id)
+                    return (Option.Some(encode_rpc_err(id, e.to_rpc_error())), false)
+                }
+            }
+            srv.state.clear_cancelled(id)
+            (Option.Some(encode_rpc_ok(id, result_json)), is_sub_listen)
+        }
+    }
+}
+
+priv fn encode_rpc_ok(id: jsonrpc.Id, result_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = try {
+        jsonrpc.encode_result_raw_into(id, result_json, mut out)?
+    } catch {
+        jsonrpc.Error { .. } => {
+            jsonrpc.encode_error_into(
+                jsonrpc.Id.null(),
+                jsonrpc.RpcError.internal_error("failed to encode JSON-RPC result"),
+                mut out,
+            )
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"UTF-8 error\"}}" }
+}
+
+priv fn encode_rpc_err(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"UTF-8 error\"}}" }
+}
+
+priv fn handle_notification<H: Handler>(
+    mut srv: Server<H>,
+    note: jsonrpc.Notification,
+) {
+    let m = note.method
+    if m == METHOD_NOTIFICATIONS_INITIALIZED {
+        srv.state.phase = .Initialized
+        srv.handler.on_initialized(mut srv.state)
+        return ()
+    }
+    if m == METHOD_NOTIFICATIONS_CANCELLED {
+        if note.params is .Some(pj) {
+            let parsed: Option<CancelledParams> = try {
+                Option.Some(decode_cancelled_params(pj)?)
+            } catch {
+                Error { .. } => Option.None,
+            }
+            if parsed is .Some(cp) {
+                srv.state.mark_cancelled(cp.request_id)
+            }
+        }
+        return ()
+    }
+    if m == METHOD_NOTIFICATIONS_ROOTS_LIST_CHANGED {
+        srv.handler.on_roots_list_changed(mut srv.state)
+        return ()
+    }
+    if m == METHOD_NOTIFICATIONS_PROGRESS {
+        srv.handler.on_client_progress(mut srv.state, note.params)
+        return ()
+    }
+}
+
+priv fn build_context(st: ServerState, id: jsonrpc.Id, params_json: Option<str>) -> RequestContext fails { Error } {
+    let meta = decode_request_meta(params_json)
+    // Validate explicit stateless protocolVersion header in `_meta`
+    let version = match meta.protocol_version {
+        .Some(pv) => {
+            if !is_version_in(pv, st.config.supported_versions) {
+                fail Error.unsupported_protocol_version(pv, st.config.supported_versions)
+            }
+            pv.clone()
+        }
+        .None => st.negotiated_version.clone() ?? PROTOCOL_VERSION_LATEST,
+    }
+    let client_caps = match meta.client_capabilities {
+        .Some(cc) => cc.clone(),
+        .None => st.client_capabilities.clone(),
+    }
+    let effective_log = meta.log_level ?? st.log_level
+    let progress_token = meta.progress_token.clone()
+    RequestContext {
+        request_id: id.clone(),
+        meta,
+        protocol_version: version,
+        client_capabilities: client_caps,
+        effective_log_level: effective_log,
+        progress_token,
+    }
+}
+
+priv fn require_initialized(st: ServerState, ctx: RequestContext) fails { Error } {
+    if !st.config.enforce_initialize {
+        return ()
+    }
+    // Stateless 2026-07-28 requests are self-describing and never require `initialize`.
+    if ctx.meta.protocol_version is .Some(_) {
+        return ()
+    }
+    if !(st.phase is .Initialized) {
+        fail Error.invalid_request("server not initialized; send 'initialize' first")
+    }
+}
+
+priv fn handle_request<H: Handler>(
+    mut srv: Server<H>,
+    req: jsonrpc.Request,
+) -> str fails { Error } {
+    let method = req.method
+
+    // -------------------------------------------------------------------------
+    // Discovery (2026-07-28 stateless) & Lifecycle (legacy stateful)
+    // -------------------------------------------------------------------------
+    if method == METHOD_SERVER_DISCOVER {
+        let res = ServerDiscoverResult {
+            supported_versions: srv.state.config.supported_versions.clone(),
+            server_info: srv.state.config.info.clone(),
+            capabilities: srv.state.config.capabilities.clone(),
+            instructions: srv.state.config.instructions.clone(),
+        }
+        return encode_server_discover_result(res)
+    }
+
+    if method == METHOD_INITIALIZE {
+        let pj = req.params ?? fail Error.invalid_params("initialize requires params object")
+        let params = decode_initialize_params(pj)?
+        let negotiated = negotiate_initialize_version(params.protocol_version)
+        srv.state.phase = .Initializing
+        srv.state.negotiated_version = Option.Some(negotiated.clone())
+        srv.state.client_capabilities = params.capabilities
+        srv.state.client_info = Option.Some(params.client_info)
+        let res = InitializeResult {
+            protocol_version: negotiated,
+            capabilities: srv.state.config.capabilities.clone(),
+            server_info: srv.state.config.info.clone(),
+            instructions: srv.state.config.instructions.clone(),
+        }
+        return encode_initialize_result(res)
+    }
+
+    if method == METHOD_PING {
+        return encode_empty_object()
+    }
+
+    // Build per-request context (validates `_meta.protocolVersion` if supplied)
+    let ctx = build_context(srv.state, req.id, req.params)?
+    require_initialized(srv.state, ctx)?
+
+    // -------------------------------------------------------------------------
+    // Logging
+    // -------------------------------------------------------------------------
+    if method == METHOD_LOGGING_SET_LEVEL {
+        if !srv.state.config.capabilities.logging {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("logging/setLevel requires params")
+        let lvl = decode_set_level_param(pj)?
+        srv.state.log_level = lvl
+        return encode_empty_object()
+    }
+
+    // -------------------------------------------------------------------------
+    // Stateless subscriptions (`2026-07-28`)
+    // -------------------------------------------------------------------------
+    if method == METHOD_SUBSCRIPTIONS_LISTEN {
+        let filter = decode_subscription_filter(req.params)
+        srv.state.subscriptions.apply_filter(filter)
+        srv.state.listening_subscriptions = true
+        return encode_empty_object()
+    }
+
+    // -------------------------------------------------------------------------
+    // Tools
+    // -------------------------------------------------------------------------
+    if method == METHOD_TOOLS_LIST {
+        if srv.state.config.capabilities.tools is .None {
+            fail Error.method_not_found(method)
+        }
+        let cursor = decode_cursor_param(req.params)
+        let page = srv.handler.list_tools(mut srv.state, ctx, cursor)?
+        return encode_tools_list_result(page.items, page.next_cursor)
+    }
+
+    if method == METHOD_TOOLS_CALL {
+        if srv.state.config.capabilities.tools is .None {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("tools/call requires params")
+        let params = decode_call_tool_params(pj)?
+        let outcome = srv.handler.call_tool(mut srv.state, ctx, params)?
+        return match outcome {
+            .Result { result } => encode_call_tool_result(result),
+            .InputRequired { input } => encode_input_required_result(input),
+            .TaskCreated { task } => encode_create_task_result(task),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Resources
+    // -------------------------------------------------------------------------
+    if method == METHOD_RESOURCES_LIST {
+        if srv.state.config.capabilities.resources is .None {
+            fail Error.method_not_found(method)
+        }
+        let cursor = decode_cursor_param(req.params)
+        let page = srv.handler.list_resources(mut srv.state, ctx, cursor)?
+        return encode_resources_list_result(page.items, page.next_cursor)
+    }
+
+    if method == METHOD_RESOURCES_TEMPLATES_LIST {
+        if srv.state.config.capabilities.resources is .None {
+            fail Error.method_not_found(method)
+        }
+        let cursor = decode_cursor_param(req.params)
+        let page = srv.handler.list_resource_templates(mut srv.state, ctx, cursor)?
+        return encode_resource_templates_list_result(page.items, page.next_cursor)
+    }
+
+    if method == METHOD_RESOURCES_READ {
+        if srv.state.config.capabilities.resources is .None {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("resources/read requires params")
+        let uri = decode_uri_param(pj, "resources/read params")?
+        let res = srv.handler.read_resource(mut srv.state, ctx, uri)?
+        return encode_read_resource_result(res)
+    }
+
+    if method == METHOD_RESOURCES_SUBSCRIBE {
+        let rc = match srv.state.config.capabilities.resources {
+            .Some(c) => c,
+            .None => fail Error.method_not_found(method),
+        }
+        if !rc.subscribe {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("resources/subscribe requires params")
+        let uri = decode_uri_param(pj, "resources/subscribe params")?
+        srv.state.subscriptions.subscribe_uri(uri)
+        return encode_empty_object()
+    }
+
+    if method == METHOD_RESOURCES_UNSUBSCRIBE {
+        let rc = match srv.state.config.capabilities.resources {
+            .Some(c) => c,
+            .None => fail Error.method_not_found(method),
+        }
+        if !rc.subscribe {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("resources/unsubscribe requires params")
+        let uri = decode_uri_param(pj, "resources/unsubscribe params")?
+        srv.state.subscriptions.unsubscribe_uri(uri)
+        return encode_empty_object()
+    }
+
+    // -------------------------------------------------------------------------
+    // Prompts
+    // -------------------------------------------------------------------------
+    if method == METHOD_PROMPTS_LIST {
+        if srv.state.config.capabilities.prompts is .None {
+            fail Error.method_not_found(method)
+        }
+        let cursor = decode_cursor_param(req.params)
+        let page = srv.handler.list_prompts(mut srv.state, ctx, cursor)?
+        return encode_prompts_list_result(page.items, page.next_cursor)
+    }
+
+    if method == METHOD_PROMPTS_GET {
+        if srv.state.config.capabilities.prompts is .None {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("prompts/get requires params")
+        let params = decode_get_prompt_params(pj)?
+        let res = srv.handler.get_prompt(mut srv.state, ctx, params)?
+        return encode_get_prompt_result(res)
+    }
+
+    // -------------------------------------------------------------------------
+    // Completions
+    // -------------------------------------------------------------------------
+    if method == METHOD_COMPLETION_COMPLETE {
+        if !srv.state.config.capabilities.completions {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("completion/complete requires params")
+        let params = decode_complete_params(pj)?
+        let res = srv.handler.complete(mut srv.state, ctx, params)?
+        return encode_completion_result(res)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tasks (`2025-11-25` experimental + `2026-07-28` extension)
+    // -------------------------------------------------------------------------
+    if method == METHOD_TASKS_GET {
+        if srv.state.config.capabilities.tasks is .None {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("tasks/get requires params")
+        let task_id = decode_task_id_param(pj)?
+        let task = match srv.state.tasks.get(task_id) {
+            .Some(t) => t,
+            .None => fail Error.invalid_params("unknown taskId: $task_id"),
+        }
+        return encode_task(task)
+    }
+
+    if method == METHOD_TASKS_RESULT {
+        if srv.state.config.capabilities.tasks is .None {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("tasks/result requires params")
+        let task_id = decode_task_id_param(pj)?
+        let task = match srv.state.tasks.get(task_id) {
+            .Some(t) => t,
+            .None => fail Error.invalid_params("unknown taskId: $task_id"),
+        }
+        if task.result_json is .Some(rj) {
+            return rj
+        }
+        if task.error is .Some(err) {
+            fail err
+        }
+        fail Error.invalid_request("task '$task_id' has not completed yet (status: ${task.status.as_str()})")
+    }
+
+    if method == METHOD_TASKS_LIST {
+        let tc = match srv.state.config.capabilities.tasks {
+            .Some(c) => c,
+            .None => fail Error.method_not_found(method),
+        }
+        if !tc.list {
+            fail Error.method_not_found(method)
+        }
+        let cursor = decode_cursor_param(req.params)
+        let page = srv.state.tasks.list(cursor, srv.state.config.page_size)?
+        return encode_tasks_list_result(page.items, page.next_cursor)
+    }
+
+    if method == METHOD_TASKS_UPDATE {
+        if srv.state.config.capabilities.tasks is .None {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("tasks/update requires params")
+        let task_id = decode_task_id_param(pj)?
+        let updated = srv.handler.on_task_update(mut srv.state, ctx, task_id, pj)?
+        srv.state.queue_task_status(updated)
+        return encode_task(updated)
+    }
+
+    if method == METHOD_TASKS_CANCEL {
+        let tc = match srv.state.config.capabilities.tasks {
+            .Some(c) => c,
+            .None => fail Error.method_not_found(method),
+        }
+        if !tc.cancel {
+            fail Error.method_not_found(method)
+        }
+        let pj = req.params ?? fail Error.invalid_params("tasks/cancel requires params")
+        let task_id = decode_task_id_param(pj)?
+        let cancelled = srv.state.tasks.cancel(task_id, "cancelled", .Some("Cancelled by client"))?
+        srv.state.queue_task_status(cancelled)
+        return encode_task(cancelled)
+    }
+
+    fail Error.method_not_found(method)
+}

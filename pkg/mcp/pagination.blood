@@ -1,0 +1,58 @@
+/// Opaque offset-cursor pagination helpers for MCP list endpoints.
+namespace mcp;
+
+/// Default page size applied when callers pass `page_size == 0`.
+pub const DEFAULT_PAGE_SIZE: u64 = 100u64;
+
+priv const CURSOR_PREFIX: str = "mcp:offset:";
+
+/// Encodes an integer list offset into an opaque MCP cursor string.
+pub fn encode_offset_cursor(offset: u64) -> str {
+    "$CURSOR_PREFIX$offset"
+}
+
+/// Decodes an offset cursor produced by `encode_offset_cursor`.
+///
+/// Passing `.None` returns `0`. Malformed cursors fail with `Error.invalid_params`.
+pub fn decode_offset_cursor(cursor: Option<str>) -> u64 fails { Error } {
+    let raw = match cursor {
+        .Some(c) => c,
+        .None => return 0u64,
+    }
+    if !raw.starts_with(CURSOR_PREFIX) {
+        fail Error.invalid_params("invalid pagination cursor")
+    }
+    let rb = std.bytes.of_str(raw)
+    let pb = std.bytes.of_str(CURSOR_PREFIX)
+    let num_str = std.text.from_utf8_slice(rb[pb.len()..rb.len()]) catch {
+        std.Malformed { .. } => fail Error.invalid_params("invalid pagination cursor"),
+    }
+    try {
+        std.num.parse_u64(num_str)?
+    } catch {
+        std.Overflow { .. } => fail Error.invalid_params("invalid pagination cursor"),
+        std.Malformed { .. } => fail Error.invalid_params("invalid pagination cursor"),
+    }
+}
+
+/// Computes `(start, end, next_cursor)` for slicing a list of length `total`.
+pub fn paginate_bounds(
+    total: u64,
+    cursor: Option<str>,
+    page_size: u64,
+) -> (u64, u64, Option<str>) fails { Error } {
+    let limit = if page_size == 0u64 { DEFAULT_PAGE_SIZE } else { page_size }
+    let start = decode_offset_cursor(cursor)?
+    if start >= total {
+        return (total, total, .None)
+    }
+    let rem = total - start
+    let take = if rem < limit { rem } else { limit }
+    let end = start + take
+    let next: Option<str> = if end < total {
+        Option.Some(encode_offset_cursor(end))
+    } else {
+        Option.None
+    }
+    (start, end, next)
+}

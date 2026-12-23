@@ -1,0 +1,400 @@
+/// Built-in JSON Schema validator and builder helpers for MCP tools and elicitations.
+///
+/// Zero external dependencies, pure Blood. Validates `type` (single or union array),
+/// `required`, `properties`, `additionalProperties`, `enum`, `const`, `minLength`/`maxLength`,
+/// `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`, `minItems`/`maxItems`, and `items`.
+namespace mcp;
+
+/// Validates `instance_json` against `schema_json`. Returns `()` if valid, or fails
+/// with `Error.invalid_params` describing the exact path and violation.
+pub fn validate_json_schema(schema_json: str, instance_json: str) fails { Error } {
+    let sdoc = try {
+        std.json.Doc.parse(schema_json)?
+    } catch {
+        std.json.Bad { .. } => fail Error.internal_error("invalid JSON schema definition"),
+    }
+    let idoc = try {
+        std.json.Doc.parse(instance_json)?
+    } catch {
+        std.json.Bad { .. } => fail Error.invalid_params("arguments must be valid JSON"),
+    }
+    validate_node(sdoc.root(), idoc.root(), "$")?
+}
+
+priv fn validate_node(
+    schema: std.json.DocNode,
+    value: std.json.DocNode,
+    path: str,
+) fails { Error } {
+    if schema.is_bool() {
+        if schema.as_bool() == .Some(false) {
+            fail Error.invalid_params("value not allowed at $path")
+        }
+        return ()
+    }
+    if !schema.is_object() {
+        return ()
+    }
+
+    // `const`
+    if schema.get("const") is .Some(cn) {
+        if cn.encode() != value.encode() {
+            fail Error.invalid_params("$path must equal constant value")
+        }
+    }
+
+    // `enum`
+    if schema.get("enum") is .Some(en) {
+        if en.is_array() {
+            let val_enc = value.encode()
+            let found = false
+            let it = en.elems()
+            loop {
+                match it.next(en) {
+                    .Some(item) => {
+                        if item.encode() == val_enc {
+                            found = true
+                            break
+                        }
+                    }
+                    .None => break,
+                }
+            }
+            if !found {
+                fail Error.invalid_params("$path must match one of the allowed enum values")
+            }
+        }
+    }
+
+    // `type`
+    if schema.get("type") is .Some(tn) {
+        if tn.as_str() is .Some(want) {
+            if !matches_schema_type(want, value) {
+                fail Error.invalid_params("$path expected type '$want'")
+            }
+        } else if tn.is_array() {
+            let matched = false
+            let it = tn.elems()
+            loop {
+                match it.next(tn) {
+                    .Some(item) => {
+                        if item.as_str() is .Some(want) {
+                            if matches_schema_type(want, value) {
+                                matched = true
+                                break
+                            }
+                        }
+                    }
+                    .None => break,
+                }
+            }
+            if !matched {
+                fail Error.invalid_params("$path does not match any allowed schema type")
+            }
+        }
+    }
+
+    // String constraints
+    if value.as_str() is .Some(s) {
+        let len = s.len()
+        if schema.get("minLength") is .Some(mn) {
+            if mn.as_u64() is .Some(min_len) {
+                if len < min_len {
+                    fail Error.invalid_params("$path string length $len is less than minLength $min_len")
+                }
+            }
+        }
+        if schema.get("maxLength") is .Some(mx) {
+            if mx.as_u64() is .Some(max_len) {
+                if len > max_len {
+                    fail Error.invalid_params("$path string length $len exceeds maxLength $max_len")
+                }
+            }
+        }
+    }
+
+    // Numeric constraints
+    if value.is_number() {
+        if value.as_f64() is .Some(num) {
+            if schema.get("minimum") is .Some(mn) {
+                if mn.as_f64() is .Some(min_v) {
+                    if num < min_v {
+                        fail Error.invalid_params("$path is less than minimum $min_v")
+                    }
+                }
+            }
+            if schema.get("maximum") is .Some(mx) {
+                if mx.as_f64() is .Some(max_v) {
+                    if num > max_v {
+                        fail Error.invalid_params("$path exceeds maximum $max_v")
+                    }
+                }
+            }
+            if schema.get("exclusiveMinimum") is .Some(mn) {
+                if mn.as_f64() is .Some(min_v) {
+                    if num <= min_v {
+                        fail Error.invalid_params("$path must be greater than $min_v")
+                    }
+                }
+            }
+            if schema.get("exclusiveMaximum") is .Some(mx) {
+                if mx.as_f64() is .Some(max_v) {
+                    if num >= max_v {
+                        fail Error.invalid_params("$path must be less than $max_v")
+                    }
+                }
+            }
+        }
+    }
+
+    // Array constraints
+    if value.is_array() {
+        let len = value.len()
+        if schema.get("minItems") is .Some(mn) {
+            if mn.as_u64() is .Some(min_i) {
+                if len < min_i {
+                    fail Error.invalid_params("$path array length $len is less than minItems $min_i")
+                }
+            }
+        }
+        if schema.get("maxItems") is .Some(mx) {
+            if mx.as_u64() is .Some(max_i) {
+                if len > max_i {
+                    fail Error.invalid_params("$path array length $len exceeds maxItems $max_i")
+                }
+            }
+        }
+        if schema.get("items") is .Some(item_schema) {
+            let it = value.elems()
+            let idx: u64 = 0
+            loop {
+                match it.next(value) {
+                    .Some(elem) => {
+                        validate_node(item_schema, elem, "$path[$idx]")?
+                        idx += 1
+                    }
+                    .None => break,
+                }
+            }
+        }
+    }
+
+    // Object constraints
+    if value.is_object() {
+        if schema.get("required") is .Some(req) {
+            if req.is_array() {
+                let it = req.elems()
+                loop {
+                    match it.next(req) {
+                        .Some(rname) => {
+                            if rname.as_str() is .Some(key) {
+                                if value.get(key) is .None {
+                                    fail Error.invalid_params("$path missing required property '$key'")
+                                }
+                            }
+                        }
+                        .None => break,
+                    }
+                }
+            }
+        }
+        let props_opt = schema.get("properties")
+        let add_opt = schema.get("additionalProperties")
+        let fit = value.fields()
+        loop {
+            match fit.next(value) {
+                .Some(f) => {
+                    let key = f.key_str()
+                    let child_path = "$path.$key"
+                    let handled = false
+                    if props_opt is .Some(props) {
+                        if props.get(key) is .Some(prop_schema) {
+                            validate_node(prop_schema, f.value, child_path)?
+                            handled = true
+                        }
+                    }
+                    if !handled {
+                        if add_opt is .Some(ap) {
+                            validate_node(ap, f.value, child_path)?
+                        }
+                    }
+                }
+                .None => break,
+            }
+        }
+    }
+}
+
+priv fn matches_schema_type(want: str, value: std.json.DocNode) -> bool {
+    if want == "string" { return value.is_str() }
+    if want == "boolean" { return value.is_bool() }
+    if want == "null" { return value.is_null() }
+    if want == "object" { return value.is_object() }
+    if want == "array" { return value.is_array() }
+    if want == "number" { return value.is_number() }
+    if want == "integer" {
+        if !value.is_number() {
+            return false
+        }
+        if value.as_i64() is .Some(_) {
+            return true
+        }
+        if value.as_u64() is .Some(_) {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+// =============================================================================
+// Lightweight JSON Schema builder helpers
+// =============================================================================
+
+/// Helper for building JSON Schema object definitions cleanly in Blood.
+@derive(std.Eq, std.Show)
+pub struct SchemaBuilder {
+    priv props: Vec<(str, str)> = [],
+    priv required: Vec<str> = [],
+    priv additional_properties: Option<bool> = .None,
+}
+
+pub fn SchemaBuilder.object() -> SchemaBuilder {
+    SchemaBuilder {}
+}
+
+pub fn SchemaBuilder.string_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move description: str,
+    is_required: bool,
+) -> SchemaBuilder {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", description)
+    w.end_object()
+    add_prop(move b, move name, w.finish(), is_required)
+}
+
+pub fn SchemaBuilder.number_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move description: str,
+    is_required: bool,
+) -> SchemaBuilder {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "number")
+    w.field_str("description", description)
+    w.end_object()
+    add_prop(move b, move name, w.finish(), is_required)
+}
+
+pub fn SchemaBuilder.integer_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move description: str,
+    is_required: bool,
+) -> SchemaBuilder {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "integer")
+    w.field_str("description", description)
+    w.end_object()
+    add_prop(move b, move name, w.finish(), is_required)
+}
+
+pub fn SchemaBuilder.bool_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move description: str,
+    is_required: bool,
+) -> SchemaBuilder {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "boolean")
+    w.field_str("description", description)
+    w.end_object()
+    add_prop(move b, move name, w.finish(), is_required)
+}
+
+pub fn SchemaBuilder.enum_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move description: str,
+    values: [str],
+    is_required: bool,
+) -> SchemaBuilder {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", description)
+    w.key("enum")
+    w.begin_array()
+    for v in values {
+        w.str(v)
+    }
+    w.end_array()
+    w.end_object()
+    add_prop(move b, move name, w.finish(), is_required)
+}
+
+pub fn SchemaBuilder.raw_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move schema_json: str,
+    is_required: bool,
+) -> SchemaBuilder {
+    add_prop(move b, move name, move schema_json, is_required)
+}
+
+pub fn SchemaBuilder.no_additional_properties(move b: SchemaBuilder) -> SchemaBuilder {
+    SchemaBuilder { additional_properties: .Some(false), ..b }
+}
+
+priv fn add_prop(
+    move b: SchemaBuilder,
+    move name: str,
+    move prop_json: str,
+    is_required: bool,
+) -> SchemaBuilder {
+    let props = b.props
+    let req = b.required
+    if is_required {
+        req.push(name.clone())
+    }
+    props.push((move name, move prop_json))
+    SchemaBuilder { props, required: req, additional_properties: b.additional_properties }
+}
+
+pub fn SchemaBuilder.build(b: SchemaBuilder) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "object")
+    if !b.props.is_empty() {
+        w.key("properties")
+        w.begin_object()
+        for p in b.props {
+            let _ = try {
+                w.field_raw(p.0, p.1)?
+            } catch {
+                std.json.Bad { .. } => w.field_null(p.0),
+            }
+        }
+        w.end_object()
+    }
+    if !b.required.is_empty() {
+        w.key("required")
+        w.begin_array()
+        for r in b.required {
+            w.str(r)
+        }
+        w.end_array()
+    }
+    if b.additional_properties is .Some(ap) {
+        w.field_bool("additionalProperties", ap)
+    }
+    w.end_object()
+    w.finish()
+}
